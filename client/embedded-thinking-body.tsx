@@ -1,5 +1,5 @@
 import { useTranslation } from "@getpaseo/plugin/client";
-import { copyText, Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { TranslationErrorCode } from "../shared/contracts.ts";
@@ -35,9 +35,10 @@ function resolveErrorSummary(
 }
 
 /**
- * Frameless reasoning translation body mounted inside vivid-activity's expanded reasoning slot.
- * Because vivid-activity only mounts this slot when a reasoning row is expanded, collapsed rows
- * incur zero upstream API calls while expanded rows immediately translate on demand.
+ * Embedded reasoning translation body mounted inside vivid-activity's expanded details slot.
+ * Renders translated text back through Vivid's native renderDefault({ text, phase: "complete" })
+ * engine so numbered steps, checkmarks, vertical connectors, 12px typography, and scroll limits
+ * stay 100% consistent with Vivid Activity.
  */
 export function EmbeddedThinkingBody({
   text,
@@ -123,78 +124,78 @@ export function EmbeddedThinkingBody({
     () =>
       StyleSheet.create({
         root: {
-          gap: layout.compact ? 6 : 8,
           minWidth: 0,
         },
         toolbar: {
+          minHeight: 28,
           flexDirection: "row",
           flexWrap: "wrap",
           alignItems: "center",
           justifyContent: "space-between",
           gap: layout.compact ? 6 : 8,
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          backgroundColor: theme.colors.surface1,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
         },
         toolbarLeft: {
           flexDirection: "row",
           alignItems: "center",
-          gap: 6,
+          gap: 5,
           flexShrink: 1,
           minWidth: 0,
         },
         toolbarRight: {
           flexDirection: "row",
           alignItems: "center",
-          gap: layout.compact ? 4 : 6,
+          gap: layout.compact ? 6 : 8,
         },
         statusRow: {
           flexDirection: "row",
           alignItems: "center",
           gap: 5,
+          minWidth: 0,
         },
         statusText: {
           color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: "500",
         },
-        badge: {
-          backgroundColor: theme.colors.surface2,
-          borderRadius: 999,
-          paddingHorizontal: 6,
-          paddingVertical: 2,
-        },
-        badgeText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 10,
-          fontWeight: "500",
-        },
-        primaryChip: {
+        manualChip: {
           flexDirection: "row",
           alignItems: "center",
           gap: 4,
-          backgroundColor: theme.colors.accent,
-          borderRadius: 6,
-          paddingHorizontal: 8,
-          paddingVertical: 3.5,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 5,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
         },
-        primaryChipText: {
-          color: theme.colors.accentForeground,
+        manualChipText: {
+          color: theme.colors.foreground,
           fontSize: 11,
-          fontWeight: "600",
+          fontWeight: "500",
         },
         segmentGroup: {
           flexDirection: "row",
           alignItems: "center",
           backgroundColor: theme.colors.surface2,
-          borderRadius: 7,
+          borderRadius: 6,
           padding: 2,
           gap: 2,
         },
         segmentButton: {
           paddingHorizontal: layout.compact ? 6 : 7,
-          paddingVertical: 2.5,
-          borderRadius: 5,
+          paddingVertical: 2,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: theme.colors.surface2,
         },
         segmentButtonActive: {
-          backgroundColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
         },
         segmentText: {
           color: theme.colors.foregroundMuted,
@@ -202,36 +203,49 @@ export function EmbeddedThinkingBody({
           fontWeight: "500",
         },
         segmentTextActive: {
-          color: theme.colors.accentForeground,
+          color: theme.colors.foreground,
           fontSize: 11,
           fontWeight: "600",
         },
-        iconButton: {
+        ghostButton: {
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          backgroundColor: theme.colors.surface2,
-          borderRadius: 6,
-          paddingHorizontal: 6,
-          paddingVertical: 4,
+          gap: 4,
+          paddingHorizontal: 4,
+          paddingVertical: 2,
         },
-        markdownWrap: {
+        ghostButtonText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "500",
+        },
+        bodyWrap: {
           minWidth: 0,
         },
-        dimmedOriginal: {
+        loadingFallback: {
           minWidth: 0,
-          opacity: 0.78,
+          opacity: 0.65,
         },
-        dividerSection: {
-          gap: 6,
-          paddingTop: 8,
+        bilingualDivider: {
+          minWidth: 0,
           borderTopWidth: 1,
           borderTopColor: theme.colors.border,
         },
-        sectionLabel: {
+        originalLabel: {
           color: theme.colors.foregroundMuted,
           fontSize: 11,
-          fontWeight: "600",
+          fontWeight: "500",
+          paddingHorizontal: 10,
+          paddingTop: 6,
+        },
+        bilingualOriginal: {
+          minWidth: 0,
+          opacity: 0.72,
+        },
+        errorWrap: {
+          paddingHorizontal: 10,
+          paddingTop: 8,
         },
         errorBanner: {
           backgroundColor: theme.colors.surface2,
@@ -249,14 +263,14 @@ export function EmbeddedThinkingBody({
         },
         errorTitle: {
           color: theme.colors.statusDanger,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "600",
           flex: 1,
         },
         errorMessage: {
           color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
-          lineHeight: 16,
+          fontSize: 11,
+          lineHeight: 15,
         },
         errorActions: {
           flexDirection: "row",
@@ -265,16 +279,16 @@ export function EmbeddedThinkingBody({
           marginTop: 2,
         },
         errorActionBtn: {
-          backgroundColor: theme.colors.surface1,
+          backgroundColor: theme.colors.surface0,
           borderColor: theme.colors.border,
           borderWidth: 1,
-          borderRadius: 6,
-          paddingHorizontal: 9,
-          paddingVertical: 4,
+          borderRadius: 5,
+          paddingHorizontal: 8,
+          paddingVertical: 3,
         },
         errorActionText: {
           color: theme.colors.foreground,
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: "600",
         },
       }),
@@ -287,26 +301,36 @@ export function EmbeddedThinkingBody({
         <View style={styles.toolbarLeft}>
           {isTranslating ? (
             <View style={styles.statusRow}>
-              <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+              <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
               <Text style={styles.statusText} numberOfLines={1}>
                 {phase === "streaming" ? t("card.titleStreaming") : t("card.titleTranslating")}
               </Text>
             </View>
           ) : translation.skipped ? (
-            <View style={styles.badge}>
-              <Text style={styles.badgeText}>{t("card.badgeSameLanguage")}</Text>
+            <View style={styles.statusRow}>
+              <Icon name="Languages" size={11} color={theme.colors.foregroundMuted} />
+              <Text style={styles.statusText} numberOfLines={1}>
+                {t("card.badgeSameLanguage")}
+              </Text>
             </View>
           ) : showManualTranslateButton ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("card.translateAction")}
               onPress={translation.translateNow}
-              style={styles.primaryChip}
+              style={styles.manualChip}
             >
-              <Icon name="Languages" size={12} color={theme.colors.accentForeground} />
-              <Text style={styles.primaryChipText}>{t("card.translateAction")}</Text>
+              <Icon name="Languages" size={11} color={theme.colors.foreground} />
+              <Text style={styles.manualChipText}>{t("card.translateAction")}</Text>
             </Pressable>
-          ) : null}
+          ) : (
+            <View style={styles.statusRow}>
+              <Icon name="Languages" size={11} color={theme.colors.foregroundMuted} />
+              <Text style={styles.statusText} numberOfLines={1}>
+                {viewLabels[effectiveDisplayMode]}
+              </Text>
+            </View>
+          )}
         </View>
 
         <View style={styles.toolbarRight}>
@@ -333,69 +357,74 @@ export function EmbeddedThinkingBody({
             accessibilityRole="button"
             accessibilityLabel={t("card.copyAction")}
             onPress={handleCopy}
-            style={styles.iconButton}
+            style={styles.ghostButton}
           >
-            <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+            <Icon name="Copy" size={11} color={theme.colors.foregroundMuted} />
+            {!layout.compact ? (
+              <Text style={styles.ghostButtonText}>{t("card.copyAction")}</Text>
+            ) : null}
           </Pressable>
         </View>
       </View>
 
       {translation.status === "error" && translation.error ? (
-        <View style={styles.errorBanner} accessibilityRole="alert">
-          <View style={styles.errorHeaderRow}>
-            <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
-            <Text style={styles.errorTitle}>
-              {resolveErrorSummary(translation.error.code, t)}
-            </Text>
-          </View>
-          {translation.error.message ? (
-            <Text style={styles.errorMessage}>{translation.error.message}</Text>
-          ) : null}
-          <View style={styles.errorActions}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={translation.retry}
-              style={styles.errorActionBtn}
-            >
-              <Text style={styles.errorActionText}>{t("card.retryAction")}</Text>
-            </Pressable>
-            {needsSettingsLink ? (
+        <View style={styles.errorWrap}>
+          <View style={styles.errorBanner} accessibilityRole="alert">
+            <View style={styles.errorHeaderRow}>
+              <Icon name="AlertCircle" size={13} color={theme.colors.statusDanger} />
+              <Text style={styles.errorTitle}>
+                {resolveErrorSummary(translation.error.code, t)}
+              </Text>
+            </View>
+            {translation.error.message ? (
+              <Text style={styles.errorMessage}>{translation.error.message}</Text>
+            ) : null}
+            <View style={styles.errorActions}>
               <Pressable
                 accessibilityRole="button"
-                onPress={() => openPluginSettings("translation")}
+                onPress={translation.retry}
                 style={styles.errorActionBtn}
               >
-                <Text style={styles.errorActionText}>{t("card.openSettingsAction")}</Text>
+                <Text style={styles.errorActionText}>{t("card.retryAction")}</Text>
               </Pressable>
-            ) : null}
+              {needsSettingsLink ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => openPluginSettings("translation")}
+                  style={styles.errorActionBtn}
+                >
+                  <Text style={styles.errorActionText}>{t("card.openSettingsAction")}</Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
         </View>
       ) : null}
 
       {effectiveDisplayMode === "original" ? (
-        <View style={styles.markdownWrap}>{renderDefault()}</View>
+        <View style={styles.bodyWrap}>{renderDefault()}</View>
       ) : effectiveDisplayMode === "translated" ? (
         translation.hasTranslation ? (
-          <View style={styles.markdownWrap}>
-            <Markdown>{normalizedTranslated}</Markdown>
+          <View style={styles.bodyWrap}>
+            {renderDefault({ text: normalizedTranslated, phase: "complete" })}
           </View>
         ) : (
-          <View style={styles.dimmedOriginal}>{renderDefault()}</View>
+          <View style={styles.loadingFallback}>{renderDefault()}</View>
         )
       ) : translation.skipped ? (
-        <View style={styles.markdownWrap}>{renderDefault()}</View>
+        <View style={styles.bodyWrap}>{renderDefault()}</View>
       ) : translation.hasTranslation ? (
         <>
-          <View style={styles.markdownWrap}>
-            <Markdown>{normalizedTranslated}</Markdown>
+          <View style={styles.bodyWrap}>
+            {renderDefault({ text: normalizedTranslated, phase: "complete" })}
           </View>
-          <View style={styles.dividerSection}>
-            <Text style={styles.sectionLabel}>{t("card.originalSectionLabel")}</Text>
-            <View style={styles.dimmedOriginal}>{renderDefault()}</View>
+          <View style={styles.bilingualDivider}>
+            <Text style={styles.originalLabel}>{t("card.originalSectionLabel")}</Text>
+            <View style={styles.bilingualOriginal}>{renderDefault()}</View>
           </View>
         </>
       ) : (
-        <View style={styles.dimmedOriginal}>{renderDefault()}</View>
+        <View style={styles.loadingFallback}>{renderDefault()}</View>
       )}
     </View>
   );

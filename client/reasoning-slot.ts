@@ -5,6 +5,11 @@ export const REASONING_BODY_SLOT_SYMBOL = Symbol.for(
   "paseo.vividActivity.reasoningBodySlot.v1",
 );
 
+export interface ReasoningBodyRenderOverride {
+  readonly text?: string;
+  readonly phase?: "streaming" | "complete";
+}
+
 export interface ReasoningBodySlotProps {
   readonly agentId: string;
   readonly text: string;
@@ -15,7 +20,7 @@ export interface ReasoningBodySlotProps {
     readonly platform: "ios" | "android" | "web";
   };
   readonly timestamp: Date;
-  readonly renderDefault: () => ReactNode;
+  readonly renderDefault: (override?: ReasoningBodyRenderOverride) => ReactNode;
 }
 
 export interface ReasoningBodySlotProvider {

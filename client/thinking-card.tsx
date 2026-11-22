@@ -110,9 +110,8 @@ export function ThinkingCard({
 
   const headerIconColor = useMemo(() => {
     if (translation.status === "error") return theme.colors.statusDanger;
-    if (isTranslating || translation.status === "done") return theme.colors.accent;
     return theme.colors.foregroundMuted;
-  }, [translation.status, isTranslating, theme.colors]);
+  }, [translation.status, theme.colors]);
 
   const subtleBadge = useMemo(() => {
     if (translation.skipped && !collapsed) return t("card.badgeSameLanguage");
@@ -261,17 +260,20 @@ export function ThinkingCard({
           flexDirection: "row",
           alignItems: "center",
           backgroundColor: theme.colors.surface2,
-          borderRadius: 7,
+          borderRadius: 6,
           padding: 2,
           gap: 2,
         },
         segmentButton: {
           paddingHorizontal: layout.compact ? 6 : 7,
-          paddingVertical: 3,
-          borderRadius: 5,
+          paddingVertical: 2,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: theme.colors.surface2,
         },
         segmentButtonActive: {
-          backgroundColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
         },
         segmentText: {
           color: theme.colors.foregroundMuted,
@@ -279,7 +281,7 @@ export function ThinkingCard({
           fontWeight: "500",
         },
         segmentTextActive: {
-          color: theme.colors.accentForeground,
+          color: theme.colors.foreground,
           fontSize: 11,
           fontWeight: "600",
         },
@@ -287,25 +289,25 @@ export function ThinkingCard({
           flexDirection: "row",
           alignItems: "center",
           gap: 4,
-          backgroundColor: theme.colors.accent,
-          borderRadius: 6,
-          paddingHorizontal: 8,
-          paddingVertical: 4,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 5,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
         },
         primaryChipText: {
-          color: theme.colors.accentForeground,
+          color: theme.colors.foreground,
           fontSize: 11,
-          fontWeight: "600",
+          fontWeight: "500",
         },
         iconButton: {
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
           gap: 4,
-          backgroundColor: theme.colors.surface2,
-          borderRadius: 6,
-          paddingHorizontal: layout.compact ? 6 : 7,
-          paddingVertical: 4,
+          paddingHorizontal: 4,
+          paddingVertical: 2,
         },
         iconButtonText: {
           color: theme.colors.foregroundMuted,
@@ -455,7 +457,7 @@ export function ThinkingCard({
               onPress={translation.translateNow}
               style={styles.primaryChip}
             >
-              <Icon name="Languages" size={12} color={theme.colors.accentForeground} />
+              <Icon name="Languages" size={11} color={theme.colors.foreground} />
               <Text style={styles.primaryChipText}>{t("card.translateAction")}</Text>
             </Pressable>
           ) : null}
@@ -485,7 +487,7 @@ export function ThinkingCard({
             onPress={handleCopy}
             style={styles.iconButton}
           >
-            <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+            <Icon name="Copy" size={11} color={theme.colors.foregroundMuted} />
             {!layout.compact ? (
               <Text style={styles.iconButtonText}>{t("card.copyAction")}</Text>
             ) : null}
@@ -548,7 +550,7 @@ export function ThinkingCard({
             <>
               {isTranslating ? (
                 <View style={styles.hintRow}>
-                  <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+                  <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
                   <Text style={styles.hintText}>{t("card.translatingHint")}</Text>
                 </View>
               ) : null}
