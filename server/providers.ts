@@ -196,6 +196,25 @@ function systemPrompt(input: ProviderRequest): string {
   return instructions.join("\n\n");
 }
 
+function isHunyuanMtModel(model: string): boolean {
+  return /(?:^|\/)hunyuan-mt/i.test(model.trim());
+}
+
+function hunyuanMtUserPrompt(input: ProviderRequest): string {
+  const language = TARGET_LANGUAGE_NAMES[input.targetLanguage];
+  let instruction: string;
+  if (input.targetLanguage === "zh-CN") {
+    instruction = "把下面的文本翻译成简体中文，不要额外解释。";
+  } else if (input.targetLanguage === "zh-TW") {
+    instruction = "把下面的文本翻译成繁體中文，不要额外解释。";
+  } else {
+    instruction = `Translate the following segment into ${language.english}, without additional explanation.`;
+  }
+  const extra = input.customPrompt.trim();
+  const header = extra ? `${instruction}\n${extra}` : instruction;
+  return `${header}\n\n${input.text}`;
+}
+
 function llmRequest(input: ProviderRequest): { url: URL; init: RequestInit } {
   if (!input.baseUrl.trim() || !input.model.trim()) {
     throw new TranslationError("not_configured", "Configure a translation endpoint and model first.");
@@ -215,7 +234,18 @@ function llmRequest(input: ProviderRequest): { url: URL; init: RequestInit } {
     case "openai-compatible":
       if (!url.pathname.endsWith("/chat/completions")) url.pathname = `${url.pathname.replace(/\/$/, "")}/chat/completions`;
       if (input.apiKey) headers.authorization = `Bearer ${input.apiKey}`;
-      body = { model: input.model, stream: true, messages: [{ role: "system", content: prompt }, { role: "user", content: input.text }] };
+      body = isHunyuanMtModel(input.model)
+        ? {
+            model: input.model,
+            stream: true,
+            temperature: 0.3,
+            messages: [{ role: "user", content: hunyuanMtUserPrompt(input) }],
+          }
+        : {
+            model: input.model,
+            stream: true,
+            messages: [{ role: "system", content: prompt }, { role: "user", content: input.text }],
+          };
       break;
     case "anthropic": {
       const path = url.pathname.replace(/\/$/, "").replace(/\/v1(?:\/messages)?$/, "");

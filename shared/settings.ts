@@ -84,10 +84,10 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
   {
     id: "siliconflow",
-    label: "SiliconFlow",
+    label: "SiliconFlow (Hunyuan-MT)",
     provider: "openai-compatible",
     baseUrl: "https://api.siliconflow.cn/v1",
-    model: "Qwen/Qwen2.5-7B-Instruct",
+    model: "tencent/Hunyuan-MT-7B",
     apiKeyEnvVar: "SILICONFLOW_API_KEY",
     requiresApiKey: true,
   },

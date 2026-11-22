@@ -58,6 +58,26 @@ test("OpenAI streams chat deltas and sends the prompt with terminology context a
   assert.deepEqual(await collect({ ...options, baseUrl: "https://example.test/custom/v1/chat/completions///" }, fetcher), ["我会", "检查配置。"]);
 });
 
+test("OpenAI adapts prompt format for specialized Hunyuan-MT models", async () => {
+  const fetcher: typeof fetch = async (_request, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, "tencent/Hunyuan-MT-7B");
+    assert.equal(body.temperature, 0.3);
+    assert.equal(body.messages.length, 1);
+    assert.equal(body.messages[0].role, "user");
+    assert.match(body.messages[0].content, /把下面的文本翻译成简体中文/);
+    assert.ok(body.messages[0].content.includes(options.text));
+    return sse([
+      'data: {"choices":[{"delta":{"content":"我将检查配置。"}}]}', "",
+      "data: [DONE]", "",
+    ]);
+  };
+  assert.deepEqual(
+    await collect({ ...options, model: "tencent/Hunyuan-MT-7B", customPrompt: "" }, fetcher),
+    ["我将检查配置。"],
+  );
+});
+
 test("OpenAI permits a genuine loopback without credentials and accepts a JSON completion", async () => {
   const fetcher: typeof fetch = async (request, init) => {
     assert.equal(String(request), "http://127.0.0.1:11434/v1/chat/completions");
