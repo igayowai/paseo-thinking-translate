@@ -2,7 +2,9 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import { ComposerTranslationToggle } from "./client/composer-toggle.tsx";
+import { EmbeddedThinkingBody } from "./client/embedded-thinking-body.tsx";
 import { messages } from "./client/messages.ts";
+import { getReasoningBodySlotRegistry } from "./client/reasoning-slot.ts";
 import { TranslationSettingsScreen } from "./client/settings-screen.tsx";
 import {
   bindSettingsStore,
@@ -49,6 +51,7 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const slotRegistry = getReasoningBodySlotRegistry();
   const unbindStore = bindSettingsStore(client);
   const unbindVividCompat = bindVividCompat(client, nudge);
 
@@ -59,8 +62,13 @@ export default function contribute(client: PluginClientContext) {
     Component: ThinkingCard,
   });
 
-  // Dynamic timeline transformer: unregistering when disabled lets Paseo rebuild its
-  // projection and seamlessly yield reasoning blocks back to vivid-activity or native UI.
+  // Dynamic contributions:
+  // - When vivid-activity hosts the reasoning body slot and respectVividFold is on, we mount
+  //   EmbeddedThinkingBody inside Vivid's slot and unregister our standalone transformer so
+  //   Vivid keeps 100% ownership of headers, timers, step counts, and turn folding.
+  // - When Vivid slot is unavailable or respectVividFold is off, we register our standalone
+  //   transformer and render ThinkingCard (still yielding legacy folded turns when applicable).
+  let removeSlotProvider: PluginCleanup | null = null;
   let removeTransformer: PluginCleanup | null = null;
   let removeComposerItem: PluginCleanup | null = null;
   let prevRespectVividFold = getSettingsStoreSnapshot().values.respectVividFold;
@@ -68,7 +76,22 @@ export default function contribute(client: PluginClientContext) {
   const syncDynamicContributions = () => {
     const { values } = getSettingsStoreSnapshot();
 
-    if (values.enabled && !removeTransformer) {
+    if (values.enabled && !removeSlotProvider) {
+      removeSlotProvider = slotRegistry.registerProvider({
+        id: "paseo-thinking-translate",
+        priority: 10,
+        Component: EmbeddedThinkingBody,
+      });
+    } else if (!values.enabled && removeSlotProvider) {
+      const remover = removeSlotProvider;
+      removeSlotProvider = null;
+      void remover();
+    }
+
+    const vividSlotActive = values.respectVividFold && slotRegistry.hasActiveHost();
+    const shouldRegisterTransformer = values.enabled && !vividSlotActive;
+
+    if (shouldRegisterTransformer && !removeTransformer) {
       removeTransformer = client.addTimelineTransformer({
         id: "thinking-translate",
         query: { itemType: "reasoning" },
@@ -96,11 +119,11 @@ export default function contribute(client: PluginClientContext) {
           };
         },
       });
-    } else if (!values.enabled && removeTransformer) {
+    } else if (!shouldRegisterTransformer && removeTransformer) {
       const remover = removeTransformer;
       removeTransformer = null;
       void remover();
-    } else if (values.enabled && values.respectVividFold !== prevRespectVividFold) {
+    } else if (shouldRegisterTransformer && values.respectVividFold !== prevRespectVividFold) {
       nudge();
     }
 
@@ -120,6 +143,7 @@ export default function contribute(client: PluginClientContext) {
 
   syncDynamicContributions();
   const unsubscribeStore = subscribeSettingsStore(syncDynamicContributions);
+  const unsubscribeSlot = slotRegistry.subscribe(syncDynamicContributions);
 
   const removeSettingsScreen = client.addSettingsScreen({
     id: "translation",
@@ -205,12 +229,18 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     disposed = true;
+    unsubscribeSlot();
+    unsubscribeStore();
+    if (removeSlotProvider) {
+      const remover = removeSlotProvider;
+      removeSlotProvider = null;
+      void remover();
+    }
     if (nudgeRegistration) {
       const remove = nudgeRegistration;
       nudgeRegistration = null;
       void remove();
     }
-    unsubscribeStore();
     if (removeTransformer) {
       const remover = removeTransformer;
       removeTransformer = null;

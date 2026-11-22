@@ -1,4 +1,4 @@
-import { useRpc, type PluginSubscriptionHandle } from "@getpaseo/plugin/client";
+import type { PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   translationLookupCacheRpc,
@@ -90,8 +90,6 @@ export function useThinkingTranslation({
   settings,
   isExpanded,
 }: UseThinkingTranslationInput): UseThinkingTranslationResult {
-  const lookupCache = useRpc(translationLookupCacheRpc);
-
   const profileFingerprint = useMemo(
     () => computeProfileFingerprint(extractCacheProfile(settings)),
     [
@@ -462,45 +460,51 @@ export function useThinkingTranslation({
         bumpNow();
       };
 
-      // Silent zero-cost cache lookup runs even when collapsed so cached previews appear immediately
+      // Silent zero-cost cache lookup runs even when collapsed so cached previews appear immediately.
+      // Always route via getBoundClient() so cross-plugin slot mounts (e.g. inside vivid-activity)
+      // send RPCs to this plugin's daemon subprocess rather than the host plugin's React RPC context.
       if (!shouldForce && wholeLookupDoneKeyRef.current !== lookupToken) {
-        wholeLookupDoneKeyRef.current = lookupToken;
-        let cancelled = false;
-        setCheckingCache(true);
-        void lookupCache({
-          texts: [trimmedText],
-          targetLanguage: settings.targetLanguage,
-        })
-          .then((response) => {
-            if (cancelled || !mountedRef.current) return;
-            setCheckingCache(false);
-            const first = response.results[0];
-            if (first?.hit) {
-              clientSegmentCache.set(wholeKey, {
-                translatedText: first.translatedText,
-                skipped: first.skipped,
-                skipReason: first.skipped ? "same_language" : undefined,
-                fromCache: true,
-                detectedLanguage: first.detectedLanguage,
-              });
-              setError(null);
-              bumpNow();
-              return;
-            }
-            if (allowUpstream) {
-              launchWholeStream();
-            }
-          })
-          .catch(() => {
-            if (cancelled || !mountedRef.current) return;
-            setCheckingCache(false);
-            if (allowUpstream) {
-              launchWholeStream();
-            }
-          });
-        return () => {
-          cancelled = true;
-        };
+        const client = getBoundClient();
+        if (client) {
+          wholeLookupDoneKeyRef.current = lookupToken;
+          let cancelled = false;
+          setCheckingCache(true);
+          void client
+            .rpc(translationLookupCacheRpc, {
+              texts: [trimmedText],
+              targetLanguage: settings.targetLanguage,
+            })
+            .then((response) => {
+              if (cancelled || !mountedRef.current) return;
+              setCheckingCache(false);
+              const first = response.results[0];
+              if (first?.hit) {
+                clientSegmentCache.set(wholeKey, {
+                  translatedText: first.translatedText,
+                  skipped: first.skipped,
+                  skipReason: first.skipped ? "same_language" : undefined,
+                  fromCache: true,
+                  detectedLanguage: first.detectedLanguage,
+                });
+                setError(null);
+                bumpNow();
+                return;
+              }
+              if (allowUpstream) {
+                launchWholeStream();
+              }
+            })
+            .catch(() => {
+              if (cancelled || !mountedRef.current) return;
+              setCheckingCache(false);
+              if (allowUpstream) {
+                launchWholeStream();
+              }
+            });
+          return () => {
+            cancelled = true;
+          };
+        }
       }
 
       if (allowUpstream) {
@@ -695,7 +699,6 @@ export function useThinkingTranslation({
     retryNonce,
     useWholeTextPath,
     wholeKey,
-    lookupCache,
     startStream,
     bumpNow,
     scheduleThrottledBump,
