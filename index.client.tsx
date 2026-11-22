@@ -1,5 +1,6 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { z } from "zod";
 import { ComposerTranslationToggle } from "./client/composer-toggle.tsx";
 import { messages } from "./client/messages.ts";
 import { TranslationSettingsScreen } from "./client/settings-screen.tsx";
@@ -10,6 +11,7 @@ import {
   subscribeSettingsStore,
 } from "./client/settings-store.ts";
 import { ThinkingCard } from "./client/thinking-card.tsx";
+import { bindVividCompat, shouldYieldToVividFold } from "./client/vivid-compat.ts";
 import {
   THINKING_TRANSLATE_KIND,
   THINKING_TRANSLATE_VERSION,
@@ -17,13 +19,38 @@ import {
 } from "./shared/contracts.ts";
 import { DISPLAY_MODES, type DisplayMode } from "./shared/settings.ts";
 
+const nudgeSchema = z.object({});
+const EmptyNudge = () => null;
+
 function nextDisplayMode(current: DisplayMode): DisplayMode {
   const idx = DISPLAY_MODES.indexOf(current);
   return DISPLAY_MODES[(idx + 1) % DISPLAY_MODES.length];
 }
 
 export default function contribute(client: PluginClientContext) {
+  let disposed = false;
+  let nudgeRegistration: PluginCleanup | null = null;
+
+  // Toggle a dummy renderer registration so Paseo's projection snapshot actually changes
+  // even under React 19 batching (avoiding add+remove in the same synchronous tick).
+  const nudge = () => {
+    if (disposed) return;
+    if (nudgeRegistration) {
+      const remove = nudgeRegistration;
+      nudgeRegistration = null;
+      void remove();
+    } else {
+      nudgeRegistration = client.addTimelineRenderer({
+        kind: "thinking-translate-nudge",
+        version: 1,
+        schema: nudgeSchema,
+        Component: EmptyNudge,
+      });
+    }
+  };
+
   const unbindStore = bindSettingsStore(client);
+  const unbindVividCompat = bindVividCompat(client, nudge);
 
   const removeRenderer = client.addTimelineRenderer({
     kind: THINKING_TRANSLATE_KIND,
@@ -36,6 +63,7 @@ export default function contribute(client: PluginClientContext) {
   // projection and seamlessly yield reasoning blocks back to vivid-activity or native UI.
   let removeTransformer: PluginCleanup | null = null;
   let removeComposerItem: PluginCleanup | null = null;
+  let prevRespectVividFold = getSettingsStoreSnapshot().values.respectVividFold;
 
   const syncDynamicContributions = () => {
     const { values } = getSettingsStoreSnapshot();
@@ -44,25 +72,39 @@ export default function contribute(client: PluginClientContext) {
       removeTransformer = client.addTimelineTransformer({
         id: "thinking-translate",
         query: { itemType: "reasoning" },
-        transform: ({ item, phase }) => ({
-          items: [
-            {
-              type: "plugin",
-              kind: THINKING_TRANSLATE_KIND,
-              version: THINKING_TRANSLATE_VERSION,
-              data: {
-                text: item.text,
-                phase,
+        transform: ({ item, phase }) => {
+          const current = getSettingsStoreSnapshot().values;
+          if (
+            phase !== "streaming" &&
+            current.respectVividFold &&
+            shouldYieldToVividFold(item.text)
+          ) {
+            return undefined;
+          }
+          return {
+            items: [
+              {
+                type: "plugin",
+                kind: THINKING_TRANSLATE_KIND,
+                version: THINKING_TRANSLATE_VERSION,
+                data: {
+                  text: item.text,
+                  phase,
+                },
               },
-            },
-          ],
-        }),
+            ],
+          };
+        },
       });
     } else if (!values.enabled && removeTransformer) {
       const remover = removeTransformer;
       removeTransformer = null;
       void remover();
+    } else if (values.enabled && values.respectVividFold !== prevRespectVividFold) {
+      nudge();
     }
+
+    prevRespectVividFold = values.respectVividFold;
 
     if (values.showComposerToggle && !removeComposerItem) {
       removeComposerItem = client.addComposerItem({
@@ -162,6 +204,12 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
+    disposed = true;
+    if (nudgeRegistration) {
+      const remove = nudgeRegistration;
+      nudgeRegistration = null;
+      void remove();
+    }
     unsubscribeStore();
     if (removeTransformer) {
       const remover = removeTransformer;
@@ -179,6 +227,7 @@ export default function contribute(client: PluginClientContext) {
     void removeToggleCommand();
     void removeSettingsScreen();
     void removeRenderer();
+    unbindVividCompat();
     unbindStore();
   };
 }

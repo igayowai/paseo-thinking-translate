@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   extractPreviewLine,
+  normalizeReasoningMarkdown,
   partitionStreamingParagraphs,
+  reasoningFoldKey,
   splitReasoningParagraphs,
 } from "../../shared/text.ts";
 import {
@@ -12,8 +14,10 @@ import {
   ClientTranslationCache,
   computeCacheHitRate,
   computeProfileFingerprint,
+  DEFAULT_MIN_ACTIVE_DELTA,
   formatBytes,
   planIncrementalTranslation,
+  shouldAllowUpstreamTranslation,
   shouldTriggerActiveTailTranslation,
   type TranslationCacheProfile,
 } from "../translation-plan.ts";
@@ -94,7 +98,9 @@ describe("ClientTranslationCache", () => {
 });
 
 describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
-  it("locks completed paragraphs and debounces growing active tail during streaming", () => {
+  it("locks completed paragraphs and debounces growing active tail with 80-char threshold", () => {
+    assert.equal(DEFAULT_MIN_ACTIVE_DELTA, 80);
+
     const cache = new ClientTranslationCache(32);
     const fp = computeProfileFingerprint(BASE_PROFILE);
 
@@ -108,6 +114,8 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: true,
+      isExpanded: true,
+      translateCollapsed: false,
     });
 
     assert.deepEqual(plan1.completed, ["First paragraph is done."]);
@@ -122,9 +130,9 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       fromCache: false,
     });
 
-    // Small active growth (< 24 chars) should NOT re-trigger tail request
+    // Small active growth (< 80 chars) should NOT re-trigger tail request
     const plan2 = planIncrementalTranslation({
-      rawText: `${text} a bit`,
+      rawText: `${text} with a short addition of forty characters here`,
       phase: "streaming",
       profileFingerprint: fp,
       cache,
@@ -132,13 +140,15 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: true,
+      isExpanded: true,
+      translateCollapsed: false,
     });
 
     assert.deepEqual(plan2.missingCompletedIndices, []);
     assert.equal(plan2.shouldTranslateActive, false);
 
-    // Larger active growth (>= 24 chars) DOES re-trigger tail request
-    const grownText = `${text} with much more detail added to cross threshold`;
+    // Larger active growth (>= 80 chars) DOES re-trigger tail request
+    const grownText = `${text} ${"a".repeat(85)}`;
     const plan3 = planIncrementalTranslation({
       rawText: grownText,
       phase: "streaming",
@@ -148,8 +158,133 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: true,
+      isExpanded: true,
+      translateCollapsed: false,
     });
     assert.equal(plan3.shouldTranslateActive, true);
+  });
+
+  it("forbids upstream translation when collapsed and translateCollapsed is false", () => {
+    assert.equal(
+      shouldAllowUpstreamTranslation({
+        mode: "auto",
+        manualRequested: false,
+        isExpanded: false,
+        translateCollapsed: false,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAllowUpstreamTranslation({
+        mode: "auto",
+        manualRequested: true,
+        isExpanded: false,
+        translateCollapsed: false,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAllowUpstreamTranslation({
+        mode: "auto",
+        manualRequested: false,
+        isExpanded: false,
+        translateCollapsed: true,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldAllowUpstreamTranslation({
+        mode: "auto",
+        manualRequested: false,
+        isExpanded: true,
+        translateCollapsed: false,
+      }),
+      true,
+    );
+
+    const cache = new ClientTranslationCache(32);
+    const fp = computeProfileFingerprint(BASE_PROFILE);
+    const collapsedPlan = planIncrementalTranslation({
+      rawText: "Para one.\n\nPara two",
+      phase: "streaming",
+      profileFingerprint: fp,
+      cache,
+      lastRequestedActiveLength: 0,
+      mode: "auto",
+      manualRequested: false,
+      streamWhileThinking: true,
+      isExpanded: false,
+      translateCollapsed: false,
+    });
+    assert.deepEqual(collapsedPlan.missingCompletedIndices, []);
+    assert.equal(collapsedPlan.shouldTranslateActive, false);
+  });
+
+  it("prevents cross-paragraph duplication when liveActiveParagraphIndex does not match active slot", () => {
+    const cache = new ClientTranslationCache(32);
+    const fp = computeProfileFingerprint(BASE_PROFILE);
+    const k0 = buildParagraphCacheKey(fp, "Para 1");
+    const k1 = buildParagraphCacheKey(fp, "Para 2");
+
+    cache.set(k0, {
+      translatedText: "第一段译文",
+      skipped: false,
+      fromCache: false,
+    });
+
+    // Stale liveActiveText still belongs to paragraph index 0, while active slot is now index 1!
+    const assembled = assembleDisplayTranslation({
+      completedKeys: [k0],
+      activeKey: k1,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "第一段译文",
+      activeFallbackText: "第一段译文",
+      liveActiveParagraphIndex: 0,
+    });
+
+    assert.equal(assembled.text, "第一段译文");
+    assert.equal(assembled.hasAnyTranslation, true);
+  });
+
+  it("keeps display text monotonic and non-shrinking during active tail refresh", () => {
+    const cache = new ClientTranslationCache(32);
+    const fp = computeProfileFingerprint(BASE_PROFILE);
+    const k0 = buildParagraphCacheKey(fp, "Para 1");
+    const k1 = buildParagraphCacheKey(fp, "Para 2 growing");
+
+    cache.set(k0, {
+      translatedText: "第一段",
+      skipped: false,
+      fromCache: true,
+    });
+
+    const fallback = "第二段较长的旧译文内容，避免高度塌陷";
+
+    // New streaming text is shorter than fallback -> MUST keep showing fallback
+    const shorterLive = assembleDisplayTranslation({
+      completedKeys: [k0],
+      activeKey: k1,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "第二段",
+      activeFallbackText: fallback,
+      liveActiveParagraphIndex: 1,
+    });
+    assert.equal(shorterLive.text, `第一段\n\n${fallback}`);
+
+    // Once new streaming text reaches or exceeds fallback length -> switch cleanly to new live text
+    const longerLiveText = "第二段较长的旧译文内容，避免高度塌陷，并且现在已经补充了更多细节";
+    const longerLive = assembleDisplayTranslation({
+      completedKeys: [k0],
+      activeKey: k1,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: longerLiveText,
+      activeFallbackText: fallback,
+      liveActiveParagraphIndex: 1,
+    });
+    assert.equal(longerLive.text, `第一段\n\n${longerLiveText}`);
   });
 
   it("respects manual mode and streamWhileThinking=false", () => {
@@ -166,6 +301,7 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "manual",
       manualRequested: false,
       streamWhileThinking: true,
+      isExpanded: true,
     });
     assert.deepEqual(manualIdle.missingCompletedIndices, []);
     assert.equal(manualIdle.shouldTranslateActive, false);
@@ -179,11 +315,12 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: false,
+      isExpanded: true,
     });
     assert.deepEqual(noStream.missingCompletedIndices, []);
     assert.equal(noStream.shouldTranslateActive, false);
 
-    // Once phase reaches complete, all paragraphs are scheduled
+    // Once phase reaches complete while expanded, all paragraphs are scheduled
     const onComplete = planIncrementalTranslation({
       rawText: text,
       phase: "complete",
@@ -193,11 +330,12 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: false,
+      isExpanded: true,
     });
     assert.deepEqual(onComplete.missingCompletedIndices, [0, 1]);
   });
 
-  it("assembles locked paragraphs with fallback tail to avoid flicker during streaming and completion", () => {
+  it("reuses tail fallback only when completing the matching final paragraph", () => {
     const cache = new ClientTranslationCache(32);
     const fp = computeProfileFingerprint(BASE_PROFILE);
     const k0 = buildParagraphCacheKey(fp, "Para 1");
@@ -209,20 +347,6 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       fromCache: true,
     });
 
-    // While new active tail request is pending (liveActiveText empty), keep fallback
-    const duringTailRefresh = assembleDisplayTranslation({
-      completedKeys: [k0],
-      activeKey: k1,
-      cache,
-      liveCompletedByKey: new Map(),
-      liveActiveText: "",
-      activeFallbackText: "第二段（旧译文）",
-    });
-    assert.equal(duringTailRefresh.text, "第一段\n\n第二段（旧译文）");
-    assert.equal(duringTailRefresh.hasAnyTranslation, true);
-    assert.equal(duringTailRefresh.allFromCache, false);
-
-    // When transitioning to complete before final paragraph finishes, preserve fallback
     const duringCompleteFinish = assembleDisplayTranslation({
       completedKeys: [k0, k1],
       activeKey: null,
@@ -230,8 +354,21 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       liveCompletedByKey: new Map(),
       liveActiveText: "",
       activeFallbackText: "第二段（旧译文）",
+      liveActiveParagraphIndex: 1,
     });
     assert.equal(duringCompleteFinish.text, "第一段\n\n第二段（旧译文）");
+
+    // Wrong index fallback is ignored
+    const mismatchedComplete = assembleDisplayTranslation({
+      completedKeys: [k0, k1],
+      activeKey: null,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "第一段旧残留",
+      liveActiveParagraphIndex: 0,
+    });
+    assert.equal(mismatchedComplete.text, "第一段");
 
     // Once final paragraph completes and is cached, assemble cleanly
     cache.set(k1, {
@@ -246,6 +383,7 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       liveCompletedByKey: new Map(),
       liveActiveText: "",
       activeFallbackText: "",
+      liveActiveParagraphIndex: null,
     });
     assert.equal(completed.text, "第一段\n\n第二段完整译文");
     assert.equal(completed.allFromCache, true);
@@ -270,6 +408,7 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       liveCompletedByKey: new Map(),
       liveActiveText: "",
       activeFallbackText: "",
+      liveActiveParagraphIndex: null,
     });
     assert.equal(assembled.allSkipped, true);
     assert.equal(assembled.hasAnyTranslation, true);
@@ -299,7 +438,34 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
   });
 });
 
-describe("shared/text.ts paragraph splitting and preview", () => {
+describe("shared/text.ts Markdown normalization, fold keys, splitting, and preview", () => {
+  it("repairs CommonMark CJK bold punctuation boundaries while preserving code fences", () => {
+    const input = [
+      "**检查状态（第一步）**接下来阅读代码。",
+      "```md",
+      "**不要修改（代码块内）**保持原样",
+      "```",
+    ].join("\n");
+
+    const normalized = normalizeReasoningMarkdown(input);
+    assert.ok(normalized.includes("**检查状态（第一步）** 接下来阅读代码。"));
+    assert.ok(normalized.includes("**不要修改（代码块内）**保持原样"));
+  });
+
+  it("produces deterministic reasoningFoldKey values matching vivid-activity format", () => {
+    const text = "Analyzing build failure in client/thinking-card.tsx";
+    const key1 = reasoningFoldKey(text);
+    const key2 = reasoningFoldKey(text);
+    assert.equal(key1, key2);
+    assert.match(key1, /^r:[0-9a-z]+:[0-9a-z]+$/);
+    assert.notEqual(key1, reasoningFoldKey(`${text}!`));
+
+    // Very long text (> 64 KiB) hashes stably via head+tail sampling
+    const hugeA = `${"a".repeat(40_000)}MIDDLE_A${"b".repeat(40_000)}`;
+    const hugeB = `${"a".repeat(40_000)}MIDDLE_A${"b".repeat(40_000)}`;
+    assert.equal(reasoningFoldKey(hugeA), reasoningFoldKey(hugeB));
+  });
+
   it("keeps fenced code blocks with blank lines intact", () => {
     const raw = [
       "Checking implementation details:",
@@ -335,10 +501,17 @@ describe("shared/text.ts paragraph splitting and preview", () => {
     assert.equal(complete.active, null);
   });
 
-  it("extracts concise single-line preview replacing fenced code blocks", () => {
-    const text = "Analyzing error\n```js\nconsole.log('hi');\n```\nnext step";
-    assert.equal(extractPreviewLine(text, 80), "Analyzing error [code] next step");
+  it("strips Markdown formatting from collapsed preview lines", () => {
+    const mdText = "**Checking `config.ts`**\n- Verify **build** step\n```js\nconsole.log(1);\n```";
+    const preview = extractPreviewLine(mdText, 120);
+    assert.equal(preview.includes("**"), false);
+    assert.equal(preview.includes("`"), false);
+    assert.ok(preview.includes("Checking config.ts"));
+    assert.ok(preview.includes("Verify build step"));
+    assert.ok(preview.includes("[code]"));
+
     assert.equal(extractPreviewLine("A very long reasoning sentence", 12), "A very long…");
-    assert.equal(extractPreviewLine("   \n  "), "");
+    assert.equal(extractPreviewLine(""), "");
+    assert.equal(extractPreviewLine("   "), "");
   });
 });

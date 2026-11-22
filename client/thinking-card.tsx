@@ -1,13 +1,20 @@
 import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { copyText, Icon, StreamedText, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { ThinkingTranslateItemData, TranslationErrorCode } from "../shared/contracts.ts";
 import { DISPLAY_MODES, type DisplayMode } from "../shared/settings.ts";
-import { extractPreviewLine } from "../shared/text.ts";
+import { extractPreviewLine, normalizeReasoningMarkdown } from "../shared/text.ts";
 import { messages } from "./messages.ts";
 import { openPluginSettings, useTranslationSettingsStore } from "./settings-store.ts";
 import { useThinkingTranslation } from "./use-thinking-translation.ts";
+import {
+  resolveEffectiveExpansionMode,
+  shouldExpandReasoningCard,
+  useIsLatestReasoning,
+  useObserveAgentVividFold,
+  useVividCompatStatus,
+} from "./vivid-compat.ts";
 
 type NullableDisplayMode = DisplayMode | null;
 type EnMessages = typeof messages.resources.en;
@@ -34,37 +41,42 @@ function resolveErrorSummary(
 }
 
 export function ThinkingCard({
+  agentId,
   item,
+  timestamp,
   theme,
   layout,
 }: PluginTimelineItemProps<ThinkingTranslateItemData>) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const { values: settings } = useTranslationSettingsStore();
+  const vividStatus = useVividCompatStatus();
   const { text, phase } = item.data;
+  const isStreaming = phase === "streaming";
+
+  useObserveAgentVividFold(agentId, phase, settings.respectVividFold);
+  const isLatest = useIsLatestReasoning(agentId, timestamp, isStreaming);
+
+  const effectiveExpansionMode = useMemo(
+    () => resolveEffectiveExpansionMode(settings, vividStatus),
+    [settings.expansionMode, settings.defaultCollapsed, vividStatus],
+  );
+
+  const autoExpanded = shouldExpandReasoningCard({
+    effectiveMode: effectiveExpansionMode,
+    isStreaming,
+    isLatest,
+    expandWhileStreaming: settings.expandWhileStreaming,
+  });
 
   const [localDisplayMode, setLocalDisplayMode] = useState<NullableDisplayMode>(null);
   const userToggledCollapseRef = useRef(false);
-  const prevDefaultCollapsedRef = useRef(settings.defaultCollapsed);
-  const [collapsed, setCollapsed] = useState(() => {
-    if (phase === "streaming" && settings.expandWhileStreaming) {
-      return false;
-    }
-    return settings.defaultCollapsed;
-  });
+  const [collapsed, setCollapsed] = useState(() => !autoExpanded);
 
-  // Expand while streaming if enabled, and react to explicit defaultCollapsed setting changes
-  // without abruptly collapsing a card the user was watching stream.
   useEffect(() => {
-    const defaultChanged = prevDefaultCollapsedRef.current !== settings.defaultCollapsed;
-    prevDefaultCollapsedRef.current = settings.defaultCollapsed;
     if (userToggledCollapseRef.current) return;
-    if (phase === "streaming" && settings.expandWhileStreaming) {
-      setCollapsed(false);
-    } else if (defaultChanged && phase === "complete") {
-      setCollapsed(settings.defaultCollapsed);
-    }
-  }, [phase, settings.defaultCollapsed, settings.expandWhileStreaming]);
+    setCollapsed(!autoExpanded);
+  }, [autoExpanded]);
 
   const effectiveDisplayMode: DisplayMode = localDisplayMode ?? settings.displayMode;
 
@@ -72,6 +84,7 @@ export function ThinkingCard({
     text,
     phase,
     settings,
+    isExpanded: !collapsed,
   });
 
   const isTranslating =
@@ -79,17 +92,15 @@ export function ThinkingCard({
     translation.status === "streaming" ||
     translation.status === "checking_cache";
 
-  const isStreamingVisual = phase === "streaming" || translation.status === "streaming";
-
   const statusTitle = useMemo(() => {
     if (translation.status === "error") {
       return t("card.titleError");
     }
     if (isTranslating) {
-      return phase === "streaming" ? t("card.titleStreaming") : t("card.titleTranslating");
+      return isStreaming ? t("card.titleStreaming") : t("card.titleTranslating");
     }
     return t("card.titleIdle");
-  }, [translation.status, isTranslating, phase, t]);
+  }, [translation.status, isTranslating, isStreaming, t]);
 
   const headerIconName = useMemo(() => {
     if (translation.status === "error") return "AlertCircle";
@@ -104,10 +115,10 @@ export function ThinkingCard({
   }, [translation.status, isTranslating, theme.colors]);
 
   const subtleBadge = useMemo(() => {
-    if (translation.skipped) return t("card.badgeSameLanguage");
-    if (phase === "streaming" && !isTranslating) return t("card.badgeStreaming");
+    if (translation.skipped && !collapsed) return t("card.badgeSameLanguage");
+    if (isStreaming && !isTranslating) return t("card.badgeStreaming");
     return null;
-  }, [translation.skipped, phase, isTranslating, t]);
+  }, [translation.skipped, collapsed, isStreaming, isTranslating, t]);
 
   const handleToggleCollapse = useCallback(() => {
     userToggledCollapseRef.current = true;
@@ -132,17 +143,42 @@ export function ThinkingCard({
       .catch(() => {
         toast.error(t("card.copyFailedToast"));
       });
-  }, [effectiveDisplayMode, translation.hasTranslation, translation.skipped, translation.translatedText, text, toast, t]);
+  }, [
+    effectiveDisplayMode,
+    translation.hasTranslation,
+    translation.skipped,
+    translation.translatedText,
+    text,
+    toast,
+    t,
+  ]);
 
   const previewText = useMemo(() => {
     const source =
       effectiveDisplayMode !== "original" && translation.hasTranslation
         ? translation.translatedText
         : text;
-    return extractPreviewLine(source, layout.compact ? 68 : 112);
-  }, [effectiveDisplayMode, translation.hasTranslation, translation.translatedText, text, layout.compact]);
+    if (!source.trim()) return "";
+    return extractPreviewLine(source, layout.compact ? 60 : 108);
+  }, [
+    effectiveDisplayMode,
+    translation.hasTranslation,
+    translation.translatedText,
+    text,
+    layout.compact,
+  ]);
+
+  const normalizedOriginal = useMemo(() => normalizeReasoningMarkdown(text), [text]);
+  const normalizedTranslated = useMemo(
+    () =>
+      translation.hasTranslation
+        ? normalizeReasoningMarkdown(translation.translatedText)
+        : "",
+    [translation.hasTranslation, translation.translatedText],
+  );
 
   const showManualTranslateButton =
+    !collapsed &&
     settings.mode === "manual" &&
     translation.status === "idle" &&
     !translation.hasTranslation &&
@@ -161,6 +197,25 @@ export function ThinkingCard({
           borderRadius: 10,
           overflow: "hidden",
         },
+        collapsedRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: layout.compact ? 6 : 8,
+          paddingHorizontal: layout.compact ? 10 : 12,
+          paddingVertical: layout.compact ? 7 : 8,
+        },
+        collapsedTitle: {
+          color: theme.colors.foreground,
+          fontSize: layout.compact ? 12 : 12.5,
+          fontWeight: "600",
+          flexShrink: 0,
+        },
+        collapsedPreview: {
+          color: theme.colors.foregroundMuted,
+          fontSize: layout.compact ? 12 : 12.5,
+          flex: 1,
+          minWidth: 0,
+        },
         header: {
           flexDirection: "row",
           flexWrap: "wrap",
@@ -169,7 +224,7 @@ export function ThinkingCard({
           gap: layout.compact ? 6 : 8,
           paddingHorizontal: layout.compact ? 10 : 12,
           paddingVertical: layout.compact ? 7 : 8,
-          borderBottomWidth: collapsed ? 0 : 1,
+          borderBottomWidth: 1,
           borderBottomColor: theme.colors.border,
         },
         headerLeft: {
@@ -257,32 +312,18 @@ export function ThinkingCard({
           fontSize: 11,
           fontWeight: "500",
         },
-        previewRow: {
-          paddingHorizontal: layout.compact ? 10 : 12,
-          paddingBottom: layout.compact ? 8 : 9,
-        },
-        previewText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: layout.compact ? 12 : 13,
-          lineHeight: layout.compact ? 17 : 18,
-        },
         body: {
           paddingHorizontal: layout.compact ? 12 : 14,
           paddingVertical: layout.compact ? 9 : 10,
           gap: layout.compact ? 8 : 10,
           minWidth: 0,
         },
-        bodyText: {
-          color: theme.colors.foreground,
-          fontSize: layout.compact ? 13 : 14,
-          lineHeight: layout.compact ? 20 : 21,
-          flexShrink: 1,
+        markdownWrap: {
+          minWidth: 0,
         },
-        mutedBodyText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: layout.compact ? 13 : 13,
-          lineHeight: layout.compact ? 19 : 20,
-          flexShrink: 1,
+        dimmedOriginal: {
+          minWidth: 0,
+          opacity: 0.78,
         },
         hintRow: {
           flexDirection: "row",
@@ -350,7 +391,7 @@ export function ThinkingCard({
           fontWeight: "600",
         },
       }),
-    [theme, layout.compact, collapsed],
+    [theme, layout.compact],
   );
 
   const viewLabels: Readonly<Record<DisplayMode, string>> = useMemo(
@@ -362,12 +403,36 @@ export function ThinkingCard({
     [t],
   );
 
+  if (collapsed) {
+    return (
+      <View style={styles.card}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("card.expandA11y")}
+          onPress={handleToggleCollapse}
+          style={styles.collapsedRow}
+        >
+          <Icon name={headerIconName} size={13} color={headerIconColor} />
+          <Text style={styles.collapsedTitle} numberOfLines={1}>
+            {statusTitle}
+          </Text>
+          {previewText ? (
+            <Text style={styles.collapsedPreview} numberOfLines={1}>
+              {previewText}
+            </Text>
+          ) : null}
+          <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.card}>
       <View style={styles.header}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={collapsed ? t("card.expandA11y") : t("card.collapseA11y")}
+          accessibilityLabel={t("card.collapseA11y")}
           onPress={handleToggleCollapse}
           style={styles.headerLeft}
         >
@@ -414,116 +479,71 @@ export function ThinkingCard({
             })}
           </View>
 
-          {!collapsed ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("card.copyAction")}
-              onPress={handleCopy}
-              style={styles.iconButton}
-            >
-              <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
-              {!layout.compact ? (
-                <Text style={styles.iconButtonText}>{t("card.copyAction")}</Text>
-              ) : null}
-            </Pressable>
-          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("card.copyAction")}
+            onPress={handleCopy}
+            style={styles.iconButton}
+          >
+            <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+            {!layout.compact ? (
+              <Text style={styles.iconButtonText}>{t("card.copyAction")}</Text>
+            ) : null}
+          </Pressable>
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={collapsed ? t("card.expandA11y") : t("card.collapseA11y")}
+            accessibilityLabel={t("card.collapseA11y")}
             onPress={handleToggleCollapse}
             style={styles.iconButton}
           >
-            <Icon
-              name={collapsed ? "ChevronDown" : "ChevronUp"}
-              size={14}
-              color={theme.colors.foregroundMuted}
-            />
+            <Icon name="ChevronUp" size={14} color={theme.colors.foregroundMuted} />
           </Pressable>
         </View>
       </View>
 
-      {collapsed ? (
-        previewText ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("card.expandA11y")}
-            onPress={handleToggleCollapse}
-            style={styles.previewRow}
-          >
-            <Text style={styles.previewText} numberOfLines={1}>
-              {previewText}
-            </Text>
-          </Pressable>
-        ) : null
-      ) : (
-        <View style={styles.body}>
-          {translation.status === "error" && translation.error ? (
-            <View style={styles.errorBanner} accessibilityRole="alert">
-              <View style={styles.errorHeaderRow}>
-                <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
-                <Text style={styles.errorTitle}>
-                  {resolveErrorSummary(translation.error.code, t)}
-                </Text>
-              </View>
-              {translation.error.message ? (
-                <Text style={styles.errorMessage}>{translation.error.message}</Text>
-              ) : null}
-              <View style={styles.errorActions}>
+      <View style={styles.body}>
+        {translation.status === "error" && translation.error ? (
+          <View style={styles.errorBanner} accessibilityRole="alert">
+            <View style={styles.errorHeaderRow}>
+              <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
+              <Text style={styles.errorTitle}>
+                {resolveErrorSummary(translation.error.code, t)}
+              </Text>
+            </View>
+            {translation.error.message ? (
+              <Text style={styles.errorMessage}>{translation.error.message}</Text>
+            ) : null}
+            <View style={styles.errorActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={translation.retry}
+                style={styles.errorActionBtn}
+              >
+                <Text style={styles.errorActionText}>{t("card.retryAction")}</Text>
+              </Pressable>
+              {needsSettingsLink ? (
                 <Pressable
                   accessibilityRole="button"
-                  onPress={translation.retry}
+                  onPress={() => openPluginSettings("translation")}
                   style={styles.errorActionBtn}
                 >
-                  <Text style={styles.errorActionText}>{t("card.retryAction")}</Text>
+                  <Text style={styles.errorActionText}>{t("card.openSettingsAction")}</Text>
                 </Pressable>
-                {needsSettingsLink ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => openPluginSettings("translation")}
-                    style={styles.errorActionBtn}
-                  >
-                    <Text style={styles.errorActionText}>{t("card.openSettingsAction")}</Text>
-                  </Pressable>
-                ) : null}
-              </View>
+              ) : null}
             </View>
-          ) : null}
+          </View>
+        ) : null}
 
-          {effectiveDisplayMode === "original" ? (
-            <StreamedText text={text} phase={phase} style={styles.bodyText} />
-          ) : effectiveDisplayMode === "translated" ? (
-            translation.hasTranslation ? (
-              <StreamedText
-                text={translation.translatedText}
-                phase={isStreamingVisual ? "streaming" : "complete"}
-                style={styles.bodyText}
-              />
-            ) : (
-              <>
-                {isTranslating ? (
-                  <View style={styles.hintRow}>
-                    <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-                    <Text style={styles.hintText}>{t("card.translatingHint")}</Text>
-                  </View>
-                ) : null}
-                <StreamedText text={text} phase={phase} style={styles.mutedBodyText} />
-              </>
-            )
-          ) : translation.skipped ? (
-            <StreamedText text={text} phase={phase} style={styles.bodyText} />
-          ) : translation.hasTranslation ? (
-            <>
-              <StreamedText
-                text={translation.translatedText}
-                phase={isStreamingVisual ? "streaming" : "complete"}
-                style={styles.bodyText}
-              />
-              <View style={styles.dividerSection}>
-                <Text style={styles.sectionLabel}>{t("card.originalSectionLabel")}</Text>
-                <StreamedText text={text} phase={phase} style={styles.mutedBodyText} />
-              </View>
-            </>
+        {effectiveDisplayMode === "original" ? (
+          <View style={styles.markdownWrap}>
+            <Markdown>{normalizedOriginal}</Markdown>
+          </View>
+        ) : effectiveDisplayMode === "translated" ? (
+          translation.hasTranslation ? (
+            <View style={styles.markdownWrap}>
+              <Markdown>{normalizedTranslated}</Markdown>
+            </View>
           ) : (
             <>
               {isTranslating ? (
@@ -532,11 +552,41 @@ export function ThinkingCard({
                   <Text style={styles.hintText}>{t("card.translatingHint")}</Text>
                 </View>
               ) : null}
-              <StreamedText text={text} phase={phase} style={styles.mutedBodyText} />
+              <View style={styles.dimmedOriginal}>
+                <Markdown>{normalizedOriginal}</Markdown>
+              </View>
             </>
-          )}
-        </View>
-      )}
+          )
+        ) : translation.skipped ? (
+          <View style={styles.markdownWrap}>
+            <Markdown>{normalizedOriginal}</Markdown>
+          </View>
+        ) : translation.hasTranslation ? (
+          <>
+            <View style={styles.markdownWrap}>
+              <Markdown>{normalizedTranslated}</Markdown>
+            </View>
+            <View style={styles.dividerSection}>
+              <Text style={styles.sectionLabel}>{t("card.originalSectionLabel")}</Text>
+              <View style={styles.dimmedOriginal}>
+                <Markdown>{normalizedOriginal}</Markdown>
+              </View>
+            </View>
+          </>
+        ) : (
+          <>
+            {isTranslating ? (
+              <View style={styles.hintRow}>
+                <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+                <Text style={styles.hintText}>{t("card.translatingHint")}</Text>
+              </View>
+            ) : null}
+            <View style={styles.dimmedOriginal}>
+              <Markdown>{normalizedOriginal}</Markdown>
+            </View>
+          </>
+        )}
+      </View>
     </View>
   );
 }

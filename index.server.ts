@@ -1,10 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  cacheClearRpc, cacheStatsRpc, credentialClearRpc, credentialSetRpc, credentialStatusRpc,
+  cacheClearRpc, cacheStatsRpc, compatFoldKeysRpc, compatStatusRpc, credentialClearRpc, credentialSetRpc, credentialStatusRpc,
   translationLookupCacheRpc, translationStreamSubscription, translationTestConnectionRpc, translationTranslateRpc,
 } from "./shared/contracts.ts";
 import { DEFAULT_TRANSLATION_SETTINGS, translationSettings } from "./shared/settings.ts";
 import { TranslationCache } from "./server/cache.ts";
+import { handleCompatFoldKeys, readVividCompatStatus } from "./server/compat.ts";
 import { CredentialStore } from "./server/credentials.ts";
 import { Translator } from "./server/translator.ts";
 
@@ -66,6 +67,9 @@ export default function contribute(server: PluginServerContext) {
     await cache.clear();
     return cache.getStats();
   });
+  server.handle(compatStatusRpc, () => readVividCompatStatus());
+  server.handle(compatFoldKeysRpc, ({ agentId }, context) =>
+    handleCompatFoldKeys(agentId, context, readVividCompatStatus()));
 
   return async () => {
     stopped = true;

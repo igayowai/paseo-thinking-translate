@@ -18,6 +18,7 @@ import {
   computeProfileFingerprint,
   extractCacheProfile,
   planIncrementalTranslation,
+  shouldAllowUpstreamTranslation,
 } from "./translation-plan.ts";
 
 export type ThinkingTranslationStatus =
@@ -40,6 +41,7 @@ export interface UseThinkingTranslationInput {
   readonly text: string;
   readonly phase: "streaming" | "complete";
   readonly settings: TranslationSettingsValues;
+  readonly isExpanded: boolean;
 }
 
 export interface UseThinkingTranslationResult {
@@ -60,10 +62,15 @@ interface ActiveSubscriptionEntry {
 
 type KeyString = string;
 type NullableKey = KeyString | null;
+type NullableNumber = number | null;
 type NullableError = ThinkingTranslationError | null;
 type SetTimeoutFn = typeof setTimeout;
 type NullableTimer = ReturnType<SetTimeoutFn> | null;
 type NullableSub = ActiveSubscriptionEntry | null;
+
+const DELTA_FLUSH_INTERVAL_MS = 380;
+const SENTENCE_BOUNDARY_MIN_INTERVAL_MS = 180;
+const SENTENCE_BOUNDARY_RE = /[。！？.!?\n]$/;
 
 const clientSegmentCache = new ClientTranslationCache(500);
 
@@ -81,6 +88,7 @@ export function useThinkingTranslation({
   text,
   phase,
   settings,
+  isExpanded,
 }: UseThinkingTranslationInput): UseThinkingTranslationResult {
   const lookupCache = useRpc(translationLookupCacheRpc);
 
@@ -103,8 +111,44 @@ export function useThinkingTranslation({
   const [checkingCache, setCheckingCache] = useState(false);
   const [error, setError] = useState<NullableError>(null);
 
-  const bump = useCallback(() => {
+  const lastDeltaFlushAtRef = useRef(0);
+  const deltaFlushTimerRef = useRef<NullableTimer>(null);
+
+  const bumpNow = useCallback(() => {
+    if (deltaFlushTimerRef.current !== null) {
+      clearTimeout(deltaFlushTimerRef.current);
+      deltaFlushTimerRef.current = null;
+    }
+    lastDeltaFlushAtRef.current = Date.now();
     setRenderTick((value) => value + 1);
+  }, []);
+
+  const scheduleThrottledBump = useCallback((latestText?: KeyString) => {
+    const now = Date.now();
+    const elapsed = now - lastDeltaFlushAtRef.current;
+    const hitSentenceBoundary =
+      latestText !== undefined && SENTENCE_BOUNDARY_RE.test(latestText);
+    const minInterval = hitSentenceBoundary
+      ? SENTENCE_BOUNDARY_MIN_INTERVAL_MS
+      : DELTA_FLUSH_INTERVAL_MS;
+
+    if (elapsed >= minInterval) {
+      if (deltaFlushTimerRef.current !== null) {
+        clearTimeout(deltaFlushTimerRef.current);
+        deltaFlushTimerRef.current = null;
+      }
+      lastDeltaFlushAtRef.current = now;
+      setRenderTick((value) => value + 1);
+      return;
+    }
+
+    if (deltaFlushTimerRef.current === null) {
+      deltaFlushTimerRef.current = setTimeout(() => {
+        deltaFlushTimerRef.current = null;
+        lastDeltaFlushAtRef.current = Date.now();
+        setRenderTick((value) => value + 1);
+      }, Math.max(40, DELTA_FLUSH_INTERVAL_MS - elapsed));
+    }
   }, []);
 
   // Track lifecycle across renders without stale closures
@@ -121,10 +165,11 @@ export function useThinkingTranslation({
   const activeSubRef = useRef<NullableSub>(null);
   const activeTimerRef = useRef<NullableTimer>(null);
   const lastActiveRequestedLenRef = useRef(0);
-  const lastActiveLaunchAtRef = useRef(0);
   const liveActiveTextRef = useRef("");
   const activeFallbackRef = useRef("");
   const activeStreamingKeyRef = useRef<NullableKey>(null);
+  const liveActiveParagraphIndexRef = useRef<NullableNumber>(null);
+  const prevCompletedCountRef = useRef(0);
 
   const wholeSubRef = useRef<NullableSub>(null);
   const liveWholeTextRef = useRef("");
@@ -132,7 +177,7 @@ export function useThinkingTranslation({
   const forceRefreshPendingRef = useRef(false);
   const prevPhaseRef = useRef(phase);
 
-  const cleanupAllWork = useCallback(() => {
+  const clearActiveTailState = useCallback(() => {
     if (activeTimerRef.current !== null) {
       clearTimeout(activeTimerRef.current);
       activeTimerRef.current = null;
@@ -140,6 +185,18 @@ export function useThinkingTranslation({
     releaseEntry(activeSubRef.current);
     activeSubRef.current = null;
     activeStreamingKeyRef.current = null;
+    lastActiveRequestedLenRef.current = 0;
+    liveActiveTextRef.current = "";
+    activeFallbackRef.current = "";
+    liveActiveParagraphIndexRef.current = null;
+  }, []);
+
+  const cleanupAllWork = useCallback(() => {
+    if (deltaFlushTimerRef.current !== null) {
+      clearTimeout(deltaFlushTimerRef.current);
+      deltaFlushTimerRef.current = null;
+    }
+    clearActiveTailState();
 
     releaseEntry(wholeSubRef.current);
     wholeSubRef.current = null;
@@ -148,23 +205,19 @@ export function useThinkingTranslation({
       releaseEntry(entry);
     }
     completedInFlightRef.current.clear();
-  }, []);
+  }, [clearActiveTailState]);
 
   // Reset per-profile runtime state when translation settings change
   useEffect(() => {
     cleanupAllWork();
     liveCompletedRef.current.clear();
     failedKeysRef.current.clear();
-    lastActiveRequestedLenRef.current = 0;
-    lastActiveLaunchAtRef.current = 0;
-    liveActiveTextRef.current = "";
-    activeFallbackRef.current = "";
     liveWholeTextRef.current = "";
     wholeLookupDoneKeyRef.current = null;
     setError(null);
     setCheckingCache(false);
-    bump();
-  }, [profileFingerprint, cleanupAllWork, bump]);
+    bumpNow();
+  }, [profileFingerprint, cleanupAllWork, bumpNow]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -259,25 +312,6 @@ export function useThinkingTranslation({
     [settings.targetLanguage],
   );
 
-  // Detect streaming -> complete transition and preserve tail fallback
-  useEffect(() => {
-    if (prevPhaseRef.current === "streaming" && phase === "complete") {
-      if (activeTimerRef.current !== null) {
-        clearTimeout(activeTimerRef.current);
-        activeTimerRef.current = null;
-      }
-      if (liveActiveTextRef.current.trim().length > 0) {
-        activeFallbackRef.current = liveActiveTextRef.current;
-      }
-      liveActiveTextRef.current = "";
-      releaseEntry(activeSubRef.current);
-      activeSubRef.current = null;
-      activeStreamingKeyRef.current = null;
-      bump();
-    }
-    prevPhaseRef.current = phase;
-  }, [phase, bump]);
-
   const wholeKey = useMemo(
     () => (trimmedText ? buildParagraphCacheKey(profileFingerprint, trimmedText) : ""),
     [profileFingerprint, trimmedText],
@@ -287,6 +321,52 @@ export function useThinkingTranslation({
     () => partitionStreamingParagraphs(trimmedText, phase),
     [trimmedText, phase],
   );
+
+  // Immediately clear stale tail state whenever a paragraph finishes and advances completed.length
+  // during streaming, preventing previous paragraph translations from duplicating into the new tail.
+  useEffect(() => {
+    const completedCount = partitions.completed.length;
+    const prevCompletedCount = prevCompletedCountRef.current;
+    const prevPhase = prevPhaseRef.current;
+
+    if (prevPhase === "streaming" && phase === "complete") {
+      if (activeTimerRef.current !== null) {
+        clearTimeout(activeTimerRef.current);
+        activeTimerRef.current = null;
+      }
+      const latestTail = liveActiveTextRef.current.trim()
+        ? liveActiveTextRef.current
+        : activeFallbackRef.current;
+      const tailIndex = liveActiveParagraphIndexRef.current;
+      releaseEntry(activeSubRef.current);
+      activeSubRef.current = null;
+      activeStreamingKeyRef.current = null;
+      liveActiveTextRef.current = "";
+
+      if (latestTail.trim().length > 0 && tailIndex === completedCount - 1) {
+        activeFallbackRef.current = latestTail;
+        liveActiveParagraphIndexRef.current = tailIndex;
+      } else {
+        activeFallbackRef.current = "";
+        liveActiveParagraphIndexRef.current = null;
+      }
+      prevCompletedCountRef.current = completedCount;
+      prevPhaseRef.current = phase;
+      bumpNow();
+      return;
+    }
+
+    if (phase === "streaming" && completedCount !== prevCompletedCount) {
+      clearActiveTailState();
+      prevCompletedCountRef.current = completedCount;
+      prevPhaseRef.current = phase;
+      bumpNow();
+      return;
+    }
+
+    prevCompletedCountRef.current = completedCount;
+    prevPhaseRef.current = phase;
+  }, [phase, partitions.completed.length, clearActiveTailState, bumpNow]);
 
   const completedKeys = useMemo(
     () =>
@@ -315,13 +395,18 @@ export function useThinkingTranslation({
     trimmedText.length > 0 &&
     (!everStreamedRef.current || !hasIncrementalHistory);
 
+  const allowUpstream = shouldAllowUpstreamTranslation({
+    mode: settings.mode,
+    manualRequested,
+    isExpanded,
+    translateCollapsed: settings.translateCollapsed,
+  });
+
   // Main orchestration effect
   useEffect(() => {
     if (!trimmedText) return;
 
-    const allowTranslate = settings.mode === "auto" || manualRequested;
-
-    // Path A: Whole-text lookup + single stream for completed history or non-streamed reasoning
+    // Path A: Whole-text cache lookup + single stream for completed history or non-streamed reasoning
     if (useWholeTextPath) {
       if (clientSegmentCache.has(wholeKey)) {
         setCheckingCache(false);
@@ -334,6 +419,7 @@ export function useThinkingTranslation({
       const shouldForce = forceRefreshPendingRef.current;
 
       const launchWholeStream = () => {
+        if (!allowUpstream) return;
         if (!mountedRef.current || wholeSubRef.current || clientSegmentCache.has(wholeKey)) return;
         const forceRefresh = forceRefreshPendingRef.current;
         forceRefreshPendingRef.current = false;
@@ -349,7 +435,7 @@ export function useThinkingTranslation({
           {
             onDelta: (fullText) => {
               liveWholeTextRef.current = fullText;
-              bump();
+              scheduleThrottledBump(fullText);
             },
             onDone: (event) => {
               wholeSubRef.current = null;
@@ -362,21 +448,21 @@ export function useThinkingTranslation({
                 detectedLanguage: event.detectedLanguage,
               });
               setError(null);
-              bump();
+              bumpNow();
             },
             onError: (err) => {
               wholeSubRef.current = null;
               failedKeysRef.current.add(wholeKey);
               setError(err);
-              bump();
+              bumpNow();
             },
           },
         );
         wholeSubRef.current = sub;
-        bump();
+        bumpNow();
       };
 
-      // Silent cache lookup first (in both auto and manual modes) unless forceRefresh
+      // Silent zero-cost cache lookup runs even when collapsed so cached previews appear immediately
       if (!shouldForce && wholeLookupDoneKeyRef.current !== lookupToken) {
         wholeLookupDoneKeyRef.current = lookupToken;
         let cancelled = false;
@@ -398,17 +484,17 @@ export function useThinkingTranslation({
                 detectedLanguage: first.detectedLanguage,
               });
               setError(null);
-              bump();
+              bumpNow();
               return;
             }
-            if (allowTranslate) {
+            if (allowUpstream) {
               launchWholeStream();
             }
           })
           .catch(() => {
             if (cancelled || !mountedRef.current) return;
             setCheckingCache(false);
-            if (allowTranslate) {
+            if (allowUpstream) {
               launchWholeStream();
             }
           });
@@ -417,8 +503,18 @@ export function useThinkingTranslation({
         };
       }
 
-      if (allowTranslate) {
+      if (allowUpstream) {
         launchWholeStream();
+      }
+      return;
+    }
+
+    // Strict collapsed guard for streaming / incremental path:
+    // Never fire upstream requests while collapsed unless translateCollapsed is enabled.
+    if (!allowUpstream) {
+      if (activeTimerRef.current !== null) {
+        clearTimeout(activeTimerRef.current);
+        activeTimerRef.current = null;
       }
       return;
     }
@@ -433,11 +529,11 @@ export function useThinkingTranslation({
       mode: settings.mode,
       manualRequested,
       streamWhileThinking: settings.streamWhileThinking,
+      isExpanded,
+      translateCollapsed: settings.translateCollapsed,
     });
 
     // 1. Translate every newly completed paragraph once and lock into cache
-    const forceRefreshForCompleted = forceRefreshPendingRef.current;
-    let launchedAnyCompleted = false;
     for (const index of plan.missingCompletedIndices) {
       const key = plan.completedKeys[index];
       const paragraphText = plan.completed[index];
@@ -446,7 +542,8 @@ export function useThinkingTranslation({
         continue;
       }
 
-      launchedAnyCompleted = true;
+      const forceRefresh = forceRefreshPendingRef.current;
+      forceRefreshPendingRef.current = false;
       const contextHint = buildContextHint(plan.completed, index);
 
       const sub = startStream(
@@ -454,21 +551,27 @@ export function useThinkingTranslation({
           text: paragraphText,
           contextHint,
           segmentKey: buildSegmentKey(profileFingerprint, index, paragraphText),
-          forceRefresh: forceRefreshForCompleted || undefined,
+          forceRefresh: forceRefresh || undefined,
         },
         {
           onDelta: (fullText) => {
             liveCompletedRef.current.set(key, fullText);
-            if (index === plan.completed.length - 1) {
+            if (
+              index === plan.completed.length - 1 &&
+              fullText.length >= activeFallbackRef.current.length
+            ) {
               activeFallbackRef.current = "";
             }
-            bump();
+            scheduleThrottledBump(fullText);
           },
           onDone: (event) => {
             completedInFlightRef.current.delete(key);
             liveCompletedRef.current.delete(key);
             if (index === plan.completed.length - 1) {
               activeFallbackRef.current = "";
+              if (liveActiveParagraphIndexRef.current === index) {
+                liveActiveParagraphIndexRef.current = null;
+              }
             }
             clientSegmentCache.set(key, {
               translatedText: event.translatedText,
@@ -478,27 +581,24 @@ export function useThinkingTranslation({
               detectedLanguage: event.detectedLanguage,
             });
             setError(null);
-            bump();
+            bumpNow();
           },
           onError: (err) => {
             completedInFlightRef.current.delete(key);
             failedKeysRef.current.add(key);
             setError(err);
-            bump();
+            bumpNow();
           },
         },
       );
 
       if (sub) {
         completedInFlightRef.current.set(key, sub);
-        bump();
+        bumpNow();
       }
     }
-    if (launchedAnyCompleted) {
-      forceRefreshPendingRef.current = false;
-    }
 
-    // 2. Debounced (with max-wait throttle) streaming translation for the active tail paragraph
+    // 2. Debounced streaming translation for the active tail paragraph
     if (plan.shouldTranslateActive && plan.active && plan.activeKey) {
       const targetText = plan.active;
       const targetKey = plan.activeKey;
@@ -509,26 +609,27 @@ export function useThinkingTranslation({
         clearTimeout(activeTimerRef.current);
       }
 
-      const elapsed = lastActiveLaunchAtRef.current > 0 ? Date.now() - lastActiveLaunchAtRef.current : 0;
-      const delayMs =
-        lastActiveLaunchAtRef.current > 0 && elapsed >= settings.streamDebounceMs && !activeSubRef.current
-          ? 0
-          : settings.streamDebounceMs;
-
       activeTimerRef.current = setTimeout(() => {
         activeTimerRef.current = null;
         if (!mountedRef.current) return;
         if (clientSegmentCache.has(targetKey)) return;
 
-        if (liveActiveTextRef.current.trim().length > 0) {
+        // Preserve existing tail text ONLY if it belongs to this same paragraph index
+        if (
+          liveActiveParagraphIndexRef.current === tailIndex &&
+          liveActiveTextRef.current.trim().length > 0
+        ) {
           activeFallbackRef.current = liveActiveTextRef.current;
+        } else if (liveActiveParagraphIndexRef.current !== tailIndex) {
+          activeFallbackRef.current = "";
         }
+
         liveActiveTextRef.current = "";
+        liveActiveParagraphIndexRef.current = tailIndex;
         releaseEntry(activeSubRef.current);
         activeSubRef.current = null;
 
         lastActiveRequestedLenRef.current = targetText.length;
-        lastActiveLaunchAtRef.current = Date.now();
         activeStreamingKeyRef.current = targetKey;
 
         const sub = startStream(
@@ -541,14 +642,22 @@ export function useThinkingTranslation({
             onDelta: (fullText) => {
               if (activeStreamingKeyRef.current !== targetKey) return;
               liveActiveTextRef.current = fullText;
-              activeFallbackRef.current = "";
-              bump();
+              const existingFallback = activeFallbackRef.current;
+              // Buffer silently while refreshing an existing tail so height never collapses
+              if (existingFallback.length > 0 && fullText.length < existingFallback.length) {
+                return;
+              }
+              if (existingFallback.length > 0) {
+                activeFallbackRef.current = "";
+              }
+              scheduleThrottledBump(fullText);
             },
             onDone: (event) => {
               if (activeStreamingKeyRef.current !== targetKey) return;
               activeSubRef.current = null;
               liveActiveTextRef.current = event.translatedText;
               activeFallbackRef.current = "";
+              liveActiveParagraphIndexRef.current = tailIndex;
               clientSegmentCache.set(targetKey, {
                 translatedText: event.translatedText,
                 skipped: event.skipped,
@@ -557,19 +666,19 @@ export function useThinkingTranslation({
                 detectedLanguage: event.detectedLanguage,
               });
               setError(null);
-              bump();
+              bumpNow();
             },
             onError: (err) => {
               if (activeStreamingKeyRef.current !== targetKey) return;
               activeSubRef.current = null;
               setError(err);
-              bump();
+              bumpNow();
             },
           },
         );
         activeSubRef.current = sub;
-        bump();
-      }, delayMs);
+        bumpNow();
+      }, settings.streamDebounceMs);
     }
   }, [
     trimmedText,
@@ -579,31 +688,31 @@ export function useThinkingTranslation({
     settings.targetLanguage,
     settings.streamWhileThinking,
     settings.streamDebounceMs,
+    settings.translateCollapsed,
+    isExpanded,
+    allowUpstream,
     manualRequested,
     retryNonce,
     useWholeTextPath,
     wholeKey,
     lookupCache,
     startStream,
-    bump,
+    bumpNow,
+    scheduleThrottledBump,
   ]);
 
   const translateNow = useCallback(() => {
     failedKeysRef.current.clear();
     setError(null);
     setManualRequested(true);
-    bump();
-  }, [bump]);
+    bumpNow();
+  }, [bumpNow]);
 
   const retry = useCallback(() => {
     cleanupAllWork();
     failedKeysRef.current.clear();
     liveCompletedRef.current.clear();
-    liveActiveTextRef.current = "";
-    activeFallbackRef.current = "";
     liveWholeTextRef.current = "";
-    lastActiveRequestedLenRef.current = 0;
-    lastActiveLaunchAtRef.current = 0;
 
     if (wholeKey) {
       clientSegmentCache.delete(wholeKey);
@@ -620,8 +729,8 @@ export function useThinkingTranslation({
     setError(null);
     setManualRequested(true);
     setRetryNonce((value) => value + 1);
-    bump();
-  }, [cleanupAllWork, wholeKey, completedKeys, partitions.active, profileFingerprint, bump]);
+    bumpNow();
+  }, [cleanupAllWork, wholeKey, completedKeys, partitions.active, profileFingerprint, bumpNow]);
 
   // Compute rendered view state
   return useMemo<UseThinkingTranslationResult>(() => {
@@ -702,6 +811,7 @@ export function useThinkingTranslation({
       liveCompletedByKey: liveCompletedRef.current,
       liveActiveText: liveActiveTextRef.current,
       activeFallbackText: activeFallbackRef.current,
+      liveActiveParagraphIndex: liveActiveParagraphIndexRef.current,
     });
 
     const isBusy =
@@ -717,7 +827,10 @@ export function useThinkingTranslation({
       status = "error";
     } else if (phase === "complete" && allCompletedReady) {
       status = assembled.allSkipped ? "skipped" : "done";
-    } else if (isBusy || (phase === "streaming" && (settings.mode === "auto" || manualRequested) && settings.streamWhileThinking)) {
+    } else if (
+      isBusy ||
+      (phase === "streaming" && allowUpstream && settings.streamWhileThinking)
+    ) {
       status = assembled.hasAnyTranslation ? "streaming" : "translating";
     } else {
       status = "idle";
@@ -741,9 +854,8 @@ export function useThinkingTranslation({
     profileFingerprint,
     completedKeys,
     phase,
-    settings.mode,
+    allowUpstream,
     settings.streamWhileThinking,
-    manualRequested,
     checkingCache,
     error,
     renderTick,

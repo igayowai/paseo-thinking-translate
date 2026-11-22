@@ -38,6 +38,7 @@ import {
   TARGET_LANGUAGE_NAMES,
   translationSettings,
   type DisplayMode,
+  type ExpansionMode,
   type ProviderKind,
   type ProviderPreset,
   type TargetLanguage,
@@ -48,6 +49,7 @@ import { messages } from "./messages.ts";
 import { syncSettingsSnapshot } from "./settings-store.ts";
 import { computeCacheHitRate, formatBytes } from "./translation-plan.ts";
 import { clearClientTranslationCache } from "./use-thinking-translation.ts";
+import { useVividCompatStatus } from "./vivid-compat.ts";
 
 type TranslationSchema = typeof translationSettings.schema;
 type ReadySettings = Extract<SettingsState<TranslationSchema>, { status: "ready" }>;
@@ -99,6 +101,7 @@ function ReadySettingsContent({
 }) {
   const { t } = useTranslation(messages);
   const toast = useToast();
+  const vividStatus = useVividCompatStatus();
 
   const fetchCredentialStatus = useRpc(credentialStatusRpc);
   const saveCredential = useRpc(credentialSetRpc);
@@ -432,6 +435,26 @@ function ReadySettingsContent({
     [t],
   );
 
+  const expansionModeOptions = useMemo(
+    () =>
+      [
+        { value: "auto", label: t("settings.display.expansionAuto") },
+        { value: "latest", label: t("settings.display.expansionLatest") },
+        { value: "never", label: t("settings.display.expansionNever") },
+        { value: "always", label: t("settings.display.expansionAlways") },
+      ] as const,
+    [t],
+  );
+
+  const vividFoldHint = useMemo(() => {
+    if (!vividStatus.vividInstalled) {
+      return t("settings.display.respectVividFoldHintMissing");
+    }
+    return vividStatus.vividFoldEnabled
+      ? t("settings.display.respectVividFoldHintActive")
+      : t("settings.display.respectVividFoldHintInactive");
+  }, [vividStatus.vividInstalled, vividStatus.vividFoldEnabled, t]);
+
   const providerOptions = useMemo(
     () =>
       [
@@ -645,12 +668,18 @@ function ReadySettingsContent({
             disabled={settings.saving}
             onValueChange={(displayMode) => void saveImmediate({ displayMode })}
           />
-          <SettingsSwitch
-            label={t("settings.display.defaultCollapsedLabel")}
-            hint={t("settings.display.defaultCollapsedHint")}
-            value={settings.values.defaultCollapsed}
+          <SettingsSelect<ExpansionMode>
+            label={t("settings.display.expansionModeLabel")}
+            hint={t("settings.display.expansionModeHint")}
+            value={settings.values.expansionMode}
+            options={expansionModeOptions}
             disabled={settings.saving}
-            onValueChange={(defaultCollapsed) => void saveImmediate({ defaultCollapsed })}
+            onValueChange={(expansionMode) =>
+              void saveImmediate({
+                expansionMode,
+                defaultCollapsed: expansionMode === "never",
+              })
+            }
           />
           <SettingsSwitch
             label={t("settings.display.expandWhileStreamingLabel")}
@@ -658,6 +687,20 @@ function ReadySettingsContent({
             value={settings.values.expandWhileStreaming}
             disabled={settings.saving}
             onValueChange={(expandWhileStreaming) => void saveImmediate({ expandWhileStreaming })}
+          />
+          <SettingsSwitch
+            label={t("settings.display.translateCollapsedLabel")}
+            hint={t("settings.display.translateCollapsedHint")}
+            value={settings.values.translateCollapsed}
+            disabled={settings.saving}
+            onValueChange={(translateCollapsed) => void saveImmediate({ translateCollapsed })}
+          />
+          <SettingsSwitch
+            label={t("settings.display.respectVividFoldLabel")}
+            hint={vividFoldHint}
+            value={settings.values.respectVividFold}
+            disabled={settings.saving}
+            onValueChange={(respectVividFold) => void saveImmediate({ respectVividFold })}
           />
           <SettingsSwitch
             label={t("settings.display.showComposerToggleLabel")}

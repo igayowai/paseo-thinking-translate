@@ -1,20 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import {
-  CacheStatsSchema, CredentialStatusSchema, translationStreamEventSchema, translationTestConnectionOutputSchema,
+  CacheStatsSchema, compatFoldKeysRpc, CredentialStatusSchema, VividCompatStatusSchema,
+  translationStreamEventSchema, translationTestConnectionOutputSchema,
   translationTranslateOutputSchema,
 } from "../../shared/contracts.ts";
 import { DEFAULT_TRANSLATION_SETTINGS, type translationSettingsSchema } from "../../shared/settings.ts";
+import { reasoningFoldKey } from "../../shared/text.ts";
 
 type SettingsState = PluginSettingsState<typeof translationSettingsSchema>;
 type Handler = (input: unknown, context?: unknown) => unknown;
 
-test("the plugin registers all nine contracts and uses a settings update that overtakes initial read", async (t) => {
+test("the plugin registers all eleven contracts and uses a settings update that overtakes initial read", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "thinking-translate-plugin-"));
   const previous = process.env.PASEO_HOME;
   process.env.PASEO_HOME = root;
@@ -51,7 +53,7 @@ test("the plugin registers all nine contracts and uses a settings update that ov
   });
   cleanup = contribute(context as unknown as PluginServerContext);
   assert.deepEqual([...handlers.keys()].sort(), [
-    "cache.clear", "cache.stats", "credential.clear", "credential.set", "credential.status",
+    "cache.clear", "cache.stats", "compat.fold_keys", "compat.status", "credential.clear", "credential.set", "credential.status",
     "translation.lookup_cache", "translation.stream", "translation.test_connection", "translation.translate",
   ]);
   const call = (name: string, input: unknown, context?: unknown) => handlers.get(name)!(input, context);
@@ -87,6 +89,38 @@ test("the plugin registers all nine contracts and uses a settings update that ov
   assert.deepEqual(requests, Array(2).fill("http://localhost:1234/v1/chat/completions"));
   assert.equal(CacheStatsSchema.parse(await call("cache.stats", {})).hits, 2);
   assert.equal(CacheStatsSchema.parse(await call("cache.clear", {})).memoryEntries, 0);
+
+  assert.equal(VividCompatStatusSchema.parse(await call("compat.status", {})).vividInstalled, false);
+  await writeFile(join(root, "config.json"), JSON.stringify({
+    pluginsEnabled: true,
+    plugins: { "vivid-activity": { source: "directory", path: "/fixture/vivid-activity" } },
+  }));
+  assert.equal(VividCompatStatusSchema.parse(await call("compat.status", {})).vividFoldEnabled, true);
+  const foldResult = await call("compat.fold_keys", { agentId: "agent-1" }, {
+    paseo: {
+      agents: {
+        ref(agentId: string) {
+          assert.equal(agentId, "agent-1");
+          return {
+            timeline: {
+              async refetch() {
+                return {
+                  agent: { status: "idle" },
+                  entries: ["first", "second"].map((reasoning, seqStart) => ({
+                    seqStart, item: { type: "reasoning", text: reasoning },
+                  })),
+                };
+              },
+            },
+          };
+        },
+      },
+    },
+  });
+  assert.deepEqual(compatFoldKeysRpc.output.parse(foldResult), {
+    foldedKeys: ["first", "second"].map(reasoningFoldKey),
+    agentRunning: false,
+  });
   await cleanup();
   cleanup = undefined;
   assert.equal(unsubscribed, true);

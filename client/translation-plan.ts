@@ -42,7 +42,7 @@ export interface AssembledTranslation {
   readonly allFromCache: boolean;
 }
 
-export const DEFAULT_MIN_ACTIVE_DELTA = 24;
+export const DEFAULT_MIN_ACTIVE_DELTA = 80;
 
 function fnv1a32(input: string): string {
   let hash = 0x811c9dc5;
@@ -154,6 +154,22 @@ export function buildContextHint(
   return previous.slice(previous.length - maxLength).trimStart();
 }
 
+/**
+ * Strict upstream translation gate: when a card is collapsed and `translateCollapsed` is false,
+ * upstream translation API calls are forbidden (only zero-cost local cache lookup is allowed).
+ */
+export function shouldAllowUpstreamTranslation(input: {
+  readonly mode: TranslationMode;
+  readonly manualRequested: boolean;
+  readonly isExpanded: boolean;
+  readonly translateCollapsed: boolean;
+}): boolean {
+  if (!input.isExpanded && !input.translateCollapsed) {
+    return false;
+  }
+  return input.mode === "auto" || input.manualRequested;
+}
+
 export function shouldTriggerActiveTailTranslation(input: {
   readonly activeText: string | null;
   readonly activeCached: boolean;
@@ -177,6 +193,8 @@ export function planIncrementalTranslation(input: {
   readonly mode: TranslationMode;
   readonly manualRequested: boolean;
   readonly streamWhileThinking: boolean;
+  readonly isExpanded?: boolean;
+  readonly translateCollapsed?: boolean;
   readonly minActiveDelta?: number;
 }): IncrementalTranslationPlan {
   const { completed, active } = partitionStreamingParagraphs(input.rawText, input.phase);
@@ -186,8 +204,12 @@ export function planIncrementalTranslation(input: {
   const activeKey = active ? buildParagraphCacheKey(input.profileFingerprint, active) : null;
   const activeCached = activeKey !== null && input.cache.has(activeKey);
 
-  const allowTranslate =
-    input.mode === "auto" || input.manualRequested;
+  const allowTranslate = shouldAllowUpstreamTranslation({
+    mode: input.mode,
+    manualRequested: input.manualRequested,
+    isExpanded: input.isExpanded ?? true,
+    translateCollapsed: input.translateCollapsed ?? false,
+  });
   const allowStreamingNow =
     input.phase === "complete" || (input.phase === "streaming" && input.streamWhileThinking);
 
@@ -224,8 +246,12 @@ export function planIncrementalTranslation(input: {
 }
 
 /**
- * Joins locked completed paragraph translations with live streaming deltas and tail fallbacks
- * so rendered text advances monotonically without flickering back to blank.
+ * Joins locked completed paragraph translations with live streaming deltas and tail fallbacks.
+ * Enforces two invariants:
+ * 1. Cross-paragraph non-duplication: live/fallback tail text is only attached when
+ *    `liveActiveParagraphIndex` matches the active paragraph slot (or the finalizing tail slot).
+ * 2. Monotonic non-shrinking display: when refreshing a tail that already has a fallback,
+ *    keep showing the fallback until the new live text is at least as long.
  */
 export function assembleDisplayTranslation(input: {
   readonly completedKeys: readonly string[];
@@ -234,6 +260,7 @@ export function assembleDisplayTranslation(input: {
   readonly liveCompletedByKey: ReadonlyMap<string, string>;
   readonly liveActiveText: string;
   readonly activeFallbackText: string;
+  readonly liveActiveParagraphIndex?: number | null;
 }): AssembledTranslation {
   const pieces: string[] = [];
   let hasAnyTranslation = false;
@@ -261,6 +288,9 @@ export function assembleDisplayTranslation(input: {
     }
   }
 
+  const liveTrimmed = input.liveActiveText.trim();
+  const fallbackTrimmed = input.activeFallbackText.trim();
+
   if (input.activeKey) {
     const cachedActive = input.cache.get(input.activeKey);
     if (cachedActive) {
@@ -269,31 +299,49 @@ export function assembleDisplayTranslation(input: {
       countedPieces += 1;
       if (!cachedActive.skipped) allSkipped = false;
       if (!cachedActive.fromCache) allFromCache = false;
-    } else if (input.liveActiveText.trim().length > 0) {
-      pieces.push(input.liveActiveText);
-      hasAnyTranslation = true;
-      countedPieces += 1;
-      allSkipped = false;
-      allFromCache = false;
-    } else if (input.activeFallbackText.trim().length > 0) {
+    } else {
+      const indexMatchesActiveSlot =
+        input.liveActiveParagraphIndex === undefined ||
+        input.liveActiveParagraphIndex === input.completedKeys.length;
+      if (indexMatchesActiveSlot) {
+        let chosenTail = "";
+        if (liveTrimmed.length > 0 && fallbackTrimmed.length > 0) {
+          chosenTail =
+            input.liveActiveText.length >= input.activeFallbackText.length
+              ? input.liveActiveText
+              : input.activeFallbackText;
+        } else if (liveTrimmed.length > 0) {
+          chosenTail = input.liveActiveText;
+        } else if (fallbackTrimmed.length > 0) {
+          chosenTail = input.activeFallbackText;
+        }
+
+        if (chosenTail.trim().length > 0) {
+          pieces.push(chosenTail);
+          hasAnyTranslation = true;
+          countedPieces += 1;
+          allSkipped = false;
+          allFromCache = false;
+        }
+      }
+    }
+  } else if (
+    input.completedKeys.length > 0 &&
+    pieces.length < input.completedKeys.length &&
+    fallbackTrimmed.length > 0
+  ) {
+    // When transitioning from streaming -> complete, only reuse the tail fallback
+    // if it belongs to the exact final paragraph now waiting to complete.
+    const indexMatchesFinalSlot =
+      input.liveActiveParagraphIndex === undefined ||
+      input.liveActiveParagraphIndex === input.completedKeys.length - 1;
+    if (indexMatchesFinalSlot) {
       pieces.push(input.activeFallbackText);
       hasAnyTranslation = true;
       countedPieces += 1;
       allSkipped = false;
       allFromCache = false;
     }
-  } else if (
-    input.completedKeys.length > 0 &&
-    pieces.length < input.completedKeys.length &&
-    input.activeFallbackText.trim().length > 0
-  ) {
-    // When transitioning from streaming -> complete, preserve the last tail translation
-    // while the final paragraph finishes translating.
-    pieces.push(input.activeFallbackText);
-    hasAnyTranslation = true;
-    countedPieces += 1;
-    allSkipped = false;
-    allFromCache = false;
   }
 
   return {

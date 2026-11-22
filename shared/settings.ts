@@ -44,6 +44,10 @@ export const TRANSLATION_MODES = ["auto", "manual"] as const;
 export const TranslationModeSchema = z.enum(TRANSLATION_MODES);
 export type TranslationMode = z.infer<typeof TranslationModeSchema>;
 
+export const EXPANSION_MODES = ["auto", "latest", "never", "always"] as const;
+export const ExpansionModeSchema = z.enum(EXPANSION_MODES);
+export type ExpansionMode = z.infer<typeof ExpansionModeSchema>;
+
 export interface ProviderPreset {
   readonly id: string;
   readonly label: string;
@@ -171,11 +175,14 @@ export const translationSettingsSchema = z.object({
   mode: TranslationModeSchema.default("auto"),
   targetLanguage: TargetLanguageSchema.default("zh-CN"),
   displayMode: DisplayModeSchema.default("translated"),
+  expansionMode: ExpansionModeSchema.default("auto"),
   defaultCollapsed: z.boolean().default(false),
   expandWhileStreaming: z.boolean().default(true),
+  translateCollapsed: z.boolean().default(false),
+  respectVividFold: z.boolean().default(true),
   skipSameLanguage: z.boolean().default(true),
   streamWhileThinking: z.boolean().default(true),
-  streamDebounceMs: z.number().int().min(200).max(5000).default(700),
+  streamDebounceMs: z.number().int().min(200).max(5000).default(1000),
   showComposerToggle: z.boolean().default(true),
   provider: ProviderKindSchema.default("openai-compatible"),
   baseUrl: z.string().trim().max(512).default("https://api.openai.com/v1"),

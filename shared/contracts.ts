@@ -214,3 +214,28 @@ export const cacheClearRpc = defineRpc({
   input: z.object({}),
   output: CacheStatsSchema,
 });
+
+export const VividCompatStatusSchema = z.object({
+  vividInstalled: z.boolean(),
+  vividFoldEnabled: z.boolean(),
+  vividTakeoverScope: z.enum(["all", "reasoning", "off"]).nullable(),
+  vividThinkingExpansion: z.enum(["latest", "never", "always"]).nullable(),
+});
+export type VividCompatStatus = z.infer<typeof VividCompatStatusSchema>;
+
+export const compatStatusRpc = defineRpc({
+  name: "compat.status",
+  input: z.object({}),
+  output: VividCompatStatusSchema,
+});
+
+export const compatFoldKeysRpc = defineRpc({
+  name: "compat.fold_keys",
+  input: z.object({
+    agentId: z.string().min(1).max(256),
+  }),
+  output: z.object({
+    foldedKeys: z.array(z.string()),
+    agentRunning: z.boolean().nullable(),
+  }),
+});
