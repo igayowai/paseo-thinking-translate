@@ -1,29 +1,38 @@
-<!--
-OVERVIEW.md is required to list your plugin in the registry. Keep it beside
-paseo-plugin.json in your repository at the pinned commit and in your npm package.
-Replace this comment with useful facts before publishing.
+Thinking Translate translates agent reasoning blocks into your chosen target language inside the Paseo timeline. It supports incremental streaming translation while an agent is thinking, automatic skipping when reasoning is already in the target language, local persistent caching, and quick switching between translated, bilingual, and original views.
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
-its install command. README assumes a GitHub audience and includes technical
-details, installation instructions, and badges. Long, AI-generated READMEs leave
-people reading past that material to understand what the plugin does.
+## How it works
 
-Write these parts in order, including only what helps someone decide to install:
+When enabled, the plugin replaces reasoning timeline items with a collapsible translation card. While an agent streams its thoughts, completed paragraphs are translated once and cached so earlier paragraphs stay stable while the active tail updates smoothly. When you turn off Thinking Translate, it unregisters its reasoning transformer immediately so Paseo or another installed reasoning plugin (such as Vivid Activity) renders reasoning blocks again.
 
-1. Describe what your plugin is and does in plain terms first.
-2. Explain how it works only when it is not obvious.
-3. Explain setup when needed: settings, accounts, tokens, providers, tools, or
-   other plugins. Include applicable daemon version and operating system
-   requirements. Setup guidance is allowed; installation instructions are not.
-4. Explain capabilities and settings worth understanding, what each option does,
-   what the plugin reads or sends and where, permissions, and known limits.
+Translation requests run in the daemon subprocess rather than the client app. Identical concurrent requests are deduplicated, long reasoning blocks are split along paragraph boundaries, and translations are cached in memory and on disk so reopening a conversation displays cached results without repeating upstream calls.
 
-Length follows complexity; a theme needs one paragraph. Choose headings only
-when they help. Use sentence case and plain factual language, with no em dashes.
-Omit installation commands, badges, changelog, contributing or license sections,
-marketing, and unsupported claims. Avoid implementation filler such as empty
-cleanup functions, theme-token field lists, or lists of absent features.
+## Setup and requirements
 
-To translate the overview, add a whole copy beside this file named for the
-language, such as OVERVIEW.zh-CN.md. Readers in that language see it instead.
--->
+Requires Paseo 0.17.1 or later. Works on desktop, web, iOS, and Android clients.
+
+Open Settings > Plugins > Thinking Translate (or run `/think-translate settings` in the composer) to configure a translation backend:
+
+- OpenAI-compatible endpoints (default): works with OpenAI, DeepSeek, OpenRouter, SiliconFlow, Ollama, LM Studio, or any compatible proxy. Built-in presets fill the base URL and default model.
+- Anthropic Messages API: sends requests to `/v1/messages` with `x-api-key`.
+- Google Gemini API: sends streaming requests to the Gemini API with `x-goog-api-key`.
+- Google Translate (free): uses the unofficial Google Translate endpoint with no API key required for quick testing.
+
+API keys are stored only on the daemon machine in a local file with owner-only permissions (`~/.paseo/plugin-data/paseo-thinking-translate/secrets.json`), or read from a daemon environment variable you specify (such as `OPENAI_API_KEY`). Raw keys are never saved in shared plugin settings, returned to clients, or printed to logs. Local endpoints such as `http://127.0.0.1:11434/v1` do not require an API key.
+
+## Capabilities and settings
+
+- Enable thinking translation: turns reasoning takeover on or off immediately across connected clients.
+- Translation mode: choose automatic translation or manual per-block translation.
+- Target language: Simplified Chinese, Traditional Chinese, English, Japanese, Korean, French, German, and Spanish.
+- Skip same language: skips upstream calls when the reasoning text (ignoring code blocks and paths) is already in the target language.
+- Stream while thinking: translates completed paragraphs and debounced streaming updates while the agent is still thinking.
+- Display mode: choose translated, bilingual, or original as the default view, and override per card at any time.
+- Collapse behavior: configure whether cards start collapsed and whether streaming thoughts auto-expand.
+- Quick controls: toggle translation from the optional composer switch, the Command Center, or the `/think-translate` slash command.
+- Cache management: view memory and disk cache statistics and clear cached translations from settings.
+
+## Data handling and limits
+
+When translation runs, the plugin sends the reasoning text (and, during streaming, a short preceding context hint) from the daemon to the translation endpoint you configured. Cached translations are stored locally on the daemon host under `~/.paseo/plugin-data/paseo-thinking-translate/cache.json`.
+
+Only reasoning timeline items are transformed; user prompts, assistant replies, and tool calls are not modified. Because Paseo resolves timeline transformers on a first-match basis, keeping Thinking Translate enabled takes precedence over lower-ordered reasoning transformers until you toggle it off.

@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import contribute from "../../index.server.ts";
+import {
+  CacheStatsSchema, CredentialStatusSchema, translationStreamEventSchema, translationTestConnectionOutputSchema,
+  translationTranslateOutputSchema,
+} from "../../shared/contracts.ts";
+import { DEFAULT_TRANSLATION_SETTINGS, type translationSettingsSchema } from "../../shared/settings.ts";
+
+type SettingsState = PluginSettingsState<typeof translationSettingsSchema>;
+type Handler = (input: unknown, context?: unknown) => unknown;
+
+test("the plugin registers all nine contracts and uses a settings update that overtakes initial read", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "thinking-translate-plugin-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = root;
+  const handlers = new Map<string, Handler>();
+  let read!: (state: SettingsState) => void;
+  const initial = new Promise<SettingsState>((resolve) => { read = resolve; });
+  let update!: (state: SettingsState) => void;
+  let unsubscribed = false;
+  const context = {
+    registerSettings(definition: { id: string }) {
+      assert.equal(definition.id, "translation");
+      return {
+        read: () => initial,
+        subscribe(callback: (state: SettingsState) => void) {
+          update = callback;
+          return () => { unsubscribed = true; };
+        },
+      };
+    },
+    handle(contract: { name: string }, handler: Handler) {
+      assert.ok(!handlers.has(contract.name));
+      handlers.set(contract.name, handler);
+    },
+  };
+  let cleanup: ReturnType<typeof contribute> | undefined;
+  t.after(async () => {
+    try {
+      await cleanup?.();
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  cleanup = contribute(context as unknown as PluginServerContext);
+  assert.deepEqual([...handlers.keys()].sort(), [
+    "cache.clear", "cache.stats", "credential.clear", "credential.set", "credential.status",
+    "translation.lookup_cache", "translation.stream", "translation.test_connection", "translation.translate",
+  ]);
+  const call = (name: string, input: unknown, context?: unknown) => handlers.get(name)!(input, context);
+  const values = { ...DEFAULT_TRANSLATION_SETTINGS, baseUrl: "http://localhost:1234/v1", model: "updated-local", apiKeyEnvVar: "" };
+  update({ status: "ready", revision: "2", values });
+  read({ status: "ready", revision: "1", values: DEFAULT_TRANSLATION_SETTINGS });
+
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (request: URL) => {
+    requests.push(String(request));
+    return Response.json({ choices: [{ message: { content: "译文" } }] });
+  });
+  assert.equal(CredentialStatusSchema.parse(await call("credential.status", {})).effectiveSource, "none");
+  const configured = CredentialStatusSchema.parse(await call("credential.set", { apiKey: "fixture-key-1234" }));
+  assert.equal(configured.effectiveSource, "stored");
+  assert.equal(configured.maskedHint, "••••1234");
+  assert.equal(CredentialStatusSchema.parse(await call("credential.clear", {})).effectiveSource, "none");
+
+  const text = "I will check the configuration.";
+  const result = translationTranslateOutputSchema.parse(await call("translation.translate", { text }));
+  assert.ok(result.ok);
+  assert.equal(result.model, values.model);
+  assert.deepEqual(await call("translation.lookup_cache", { texts: [text] }), {
+    results: [{ hit: true, translatedText: "译文", skipped: false, detectedLanguage: "en" }],
+  });
+  const events: string[] = [];
+  await call("translation.stream", { text }, {
+    signal: new AbortController().signal,
+    async push(event: unknown) { events.push(translationStreamEventSchema.parse(event).type); },
+  });
+  assert.deepEqual(events, ["started", "done"]);
+  assert.equal(translationTestConnectionOutputSchema.parse(await call("translation.test_connection", {})).ok, true);
+  assert.deepEqual(requests, Array(2).fill("http://localhost:1234/v1/chat/completions"));
+  assert.equal(CacheStatsSchema.parse(await call("cache.stats", {})).hits, 2);
+  assert.equal(CacheStatsSchema.parse(await call("cache.clear", {})).memoryEntries, 0);
+  await cleanup();
+  cleanup = undefined;
+  assert.equal(unsubscribed, true);
+});
