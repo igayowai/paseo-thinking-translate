@@ -116,14 +116,10 @@
     }
   },
   "card": {
-    "titleStreaming": "思考中 · 翻译中",
+    "titleStreaming": "思考中…",
     "titleTranslating": "翻译中…",
-    "titleTranslated": "思考过程 · 已译",
-    "titleOriginal": "思考过程 · 原文",
     "titleIdle": "思考过程",
-    "titleManualPending": "思考过程 · 待翻译",
     "titleError": "翻译失败",
-    "badgeCached": "缓存",
     "badgeSameLanguage": "已是目标语言",
     "badgeStreaming": "实时",
     "viewTranslated": "译文",

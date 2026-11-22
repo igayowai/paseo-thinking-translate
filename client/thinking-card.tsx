@@ -88,17 +88,8 @@ export function ThinkingCard({
     if (isTranslating) {
       return phase === "streaming" ? t("card.titleStreaming") : t("card.titleTranslating");
     }
-    if (translation.status === "done") {
-      return t("card.titleTranslated");
-    }
-    if (translation.status === "skipped") {
-      return t("card.titleOriginal");
-    }
-    if (settings.mode === "manual" && !translation.hasTranslation) {
-      return t("card.titleManualPending");
-    }
     return t("card.titleIdle");
-  }, [translation.status, translation.hasTranslation, isTranslating, phase, settings.mode, t]);
+  }, [translation.status, isTranslating, phase, t]);
 
   const headerIconName = useMemo(() => {
     if (translation.status === "error") return "AlertCircle";
@@ -114,10 +105,9 @@ export function ThinkingCard({
 
   const subtleBadge = useMemo(() => {
     if (translation.skipped) return t("card.badgeSameLanguage");
-    if (translation.fromCache && translation.status === "done") return t("card.badgeCached");
     if (phase === "streaming" && !isTranslating) return t("card.badgeStreaming");
     return null;
-  }, [translation.skipped, translation.fromCache, translation.status, phase, isTranslating, t]);
+  }, [translation.skipped, phase, isTranslating, t]);
 
   const handleToggleCollapse = useCallback(() => {
     userToggledCollapseRef.current = true;
@@ -277,19 +267,22 @@ export function ThinkingCard({
           lineHeight: layout.compact ? 17 : 18,
         },
         body: {
-          paddingHorizontal: layout.compact ? 10 : 12,
+          paddingHorizontal: layout.compact ? 12 : 14,
           paddingVertical: layout.compact ? 9 : 10,
           gap: layout.compact ? 8 : 10,
+          minWidth: 0,
         },
         bodyText: {
           color: theme.colors.foreground,
-          fontSize: layout.compact ? 13 : 13.5,
-          lineHeight: layout.compact ? 19 : 20,
+          fontSize: layout.compact ? 13 : 14,
+          lineHeight: layout.compact ? 20 : 21,
+          flexShrink: 1,
         },
         mutedBodyText: {
           color: theme.colors.foregroundMuted,
-          fontSize: layout.compact ? 12.5 : 13,
-          lineHeight: layout.compact ? 18 : 19,
+          fontSize: layout.compact ? 13 : 13,
+          lineHeight: layout.compact ? 19 : 20,
+          flexShrink: 1,
         },
         hintRow: {
           flexDirection: "row",

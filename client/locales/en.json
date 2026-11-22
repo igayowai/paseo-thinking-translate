@@ -116,14 +116,10 @@
     }
   },
   "card": {
-    "titleStreaming": "Thinking · Translating",
+    "titleStreaming": "Thinking…",
     "titleTranslating": "Translating…",
-    "titleTranslated": "Thinking · Translated",
-    "titleOriginal": "Thinking · Original",
     "titleIdle": "Thinking",
-    "titleManualPending": "Thinking · Ready to translate",
     "titleError": "Translation failed",
-    "badgeCached": "Cached",
     "badgeSameLanguage": "Same language",
     "badgeStreaming": "Live",
     "viewTranslated": "Trans",
