@@ -27,10 +27,15 @@
       "targetLanguageHint": "思考过程翻译后的输出语言。",
       "skipSameLanguageLabel": "同语种智能跳过",
       "skipSameLanguageHint": "当思考内容本身已是目标语言时，自动跳过翻译以节省耗时与费用。",
+      "streamStyleLabel": "译文呈现时机",
+      "streamStyleHint": "选择译文上屏时机。推荐段落稳定模式：每段思考定型且翻译完成后一次性显示，不跳字、不改写前文。",
+      "streamStyleParagraph": "段落稳定后呈现（推荐）",
+      "streamStyleComplete": "思考结束后一次性呈现",
+      "streamStyleLive": "实时流式追踪",
       "streamWhileThinkingLabel": "思考过程中流式翻译",
       "streamWhileThinkingHint": "已完成段落立即锁定翻译，正在生成的末尾段落按防抖间隔流式更新。",
       "streamDebounceLabel": "流式防抖间隔",
-      "streamDebounceHint": "末尾段落内容增长后等待多久发起增量流式译文更新。",
+      "streamDebounceHint": "仅在「实时流式追踪」模式下生效：末尾残段增长后等待多久发起增量刷新。",
       "debounceOption": "{{ms}} 毫秒"
     },
     "display": {

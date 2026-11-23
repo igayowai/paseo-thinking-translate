@@ -27,10 +27,15 @@
       "targetLanguageHint": "Language used for translated reasoning blocks.",
       "skipSameLanguageLabel": "Smart skip same language",
       "skipSameLanguageHint": "Skip translation when the thinking text is already written in the target language.",
+      "streamStyleLabel": "Translation display timing",
+      "streamStyleHint": "Choose when translated text appears. Paragraph mode waits for each finished paragraph to translate cleanly without jitter or rewrites.",
+      "streamStyleParagraph": "After each paragraph settles (Recommended)",
+      "streamStyleComplete": "Once thinking completes",
+      "streamStyleLive": "Live streaming tail",
       "streamWhileThinkingLabel": "Stream while thinking",
       "streamWhileThinkingHint": "Translate completed paragraphs immediately and stream the active tail while the agent is still thinking.",
       "streamDebounceLabel": "Streaming tail debounce",
-      "streamDebounceHint": "Wait time before refreshing the active streaming paragraph translation.",
+      "streamDebounceHint": "Only applies in Live streaming tail mode. Wait time before refreshing the active streaming paragraph.",
       "debounceOption": "{{ms}} ms"
     },
     "display": {

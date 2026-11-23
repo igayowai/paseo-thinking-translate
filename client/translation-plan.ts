@@ -1,6 +1,7 @@
 import type { TranslationSkipReason } from "../shared/contracts.ts";
 import type {
   ProviderKind,
+  StreamStyle,
   TargetLanguage,
   TranslationMode,
   TranslationSettingsValues,
@@ -184,6 +185,22 @@ export function shouldTriggerActiveTailTranslation(input: {
   return Math.abs(activeText.length - lastRequestedLength) >= minDelta;
 }
 
+/**
+ * Resolves the effective streaming presentation style while staying backward-compatible
+ * with older saved settings where `streamWhileThinking: false` disabled mid-thought updates.
+ */
+export function resolveEffectiveStreamStyle(
+  settings: Pick<TranslationSettingsValues, "streamStyle" | "streamWhileThinking">,
+): StreamStyle {
+  if (settings.streamStyle === "live" && settings.streamWhileThinking) {
+    return "live";
+  }
+  if (settings.streamStyle === "complete" || !settings.streamWhileThinking) {
+    return "complete";
+  }
+  return "paragraph";
+}
+
 export function planIncrementalTranslation(input: {
   readonly rawText: string;
   readonly phase: "streaming" | "complete";
@@ -193,6 +210,7 @@ export function planIncrementalTranslation(input: {
   readonly mode: TranslationMode;
   readonly manualRequested: boolean;
   readonly streamWhileThinking: boolean;
+  readonly streamStyle?: StreamStyle;
   readonly isExpanded?: boolean;
   readonly translateCollapsed?: boolean;
   readonly minActiveDelta?: number;
@@ -210,11 +228,15 @@ export function planIncrementalTranslation(input: {
     isExpanded: input.isExpanded ?? true,
     translateCollapsed: input.translateCollapsed ?? false,
   });
-  const allowStreamingNow =
-    input.phase === "complete" || (input.phase === "streaming" && input.streamWhileThinking);
+  const effectiveStyle = resolveEffectiveStreamStyle({
+    streamStyle: input.streamStyle ?? "paragraph",
+    streamWhileThinking: input.streamWhileThinking,
+  });
+  const allowCompletedNow =
+    input.phase === "complete" || (input.phase === "streaming" && effectiveStyle !== "complete");
 
   const missingCompletedIndices: number[] = [];
-  if (allowTranslate && allowStreamingNow) {
+  if (allowTranslate && allowCompletedNow) {
     for (let i = 0; i < completedKeys.length; i += 1) {
       if (!input.cache.has(completedKeys[i])) {
         missingCompletedIndices.push(i);
@@ -225,7 +247,7 @@ export function planIncrementalTranslation(input: {
   const shouldTranslateActive =
     allowTranslate &&
     input.phase === "streaming" &&
-    input.streamWhileThinking &&
+    effectiveStyle === "live" &&
     shouldTriggerActiveTailTranslation({
       activeText: active,
       activeCached,

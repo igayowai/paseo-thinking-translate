@@ -17,6 +17,7 @@ import {
   DEFAULT_MIN_ACTIVE_DELTA,
   formatBytes,
   planIncrementalTranslation,
+  resolveEffectiveStreamStyle,
   shouldAllowUpstreamTranslation,
   shouldTriggerActiveTailTranslation,
   type TranslationCacheProfile,
@@ -97,8 +98,94 @@ describe("ClientTranslationCache", () => {
   });
 });
 
+describe("resolveEffectiveStreamStyle & streamStyle planning modes", () => {
+  it("resolves effective stream style with backward compatibility for streamWhileThinking", () => {
+    assert.equal(
+      resolveEffectiveStreamStyle({ streamStyle: "paragraph", streamWhileThinking: true }),
+      "paragraph",
+    );
+    assert.equal(
+      resolveEffectiveStreamStyle({ streamStyle: "live", streamWhileThinking: true }),
+      "live",
+    );
+    assert.equal(
+      resolveEffectiveStreamStyle({ streamStyle: "live", streamWhileThinking: false }),
+      "complete",
+    );
+    assert.equal(
+      resolveEffectiveStreamStyle({ streamStyle: "paragraph", streamWhileThinking: false }),
+      "complete",
+    );
+    assert.equal(
+      resolveEffectiveStreamStyle({ streamStyle: "complete", streamWhileThinking: true }),
+      "complete",
+    );
+  });
+
+  it("paragraph mode (default) translates only settled paragraphs and never active tails", () => {
+    const cache = new ClientTranslationCache(32);
+    const fp = computeProfileFingerprint(BASE_PROFILE);
+    const text = `First settled paragraph.\n\nActive unfinished tail ${"x".repeat(200)}`;
+
+    const plan = planIncrementalTranslation({
+      rawText: text,
+      phase: "streaming",
+      profileFingerprint: fp,
+      cache,
+      lastRequestedActiveLength: 0,
+      mode: "auto",
+      manualRequested: false,
+      streamWhileThinking: true,
+      streamStyle: "paragraph",
+      isExpanded: true,
+    });
+
+    assert.deepEqual(plan.completed, ["First settled paragraph."]);
+    assert.deepEqual(plan.missingCompletedIndices, [0]);
+    assert.equal(plan.shouldTranslateActive, false);
+  });
+
+  it("complete mode skips all upstream translation while streaming and translates once complete", () => {
+    const cache = new ClientTranslationCache(32);
+    const fp = computeProfileFingerprint(BASE_PROFILE);
+    const text = "First settled paragraph.\n\nSecond paragraph";
+
+    const streamingPlan = planIncrementalTranslation({
+      rawText: text,
+      phase: "streaming",
+      profileFingerprint: fp,
+      cache,
+      lastRequestedActiveLength: 0,
+      mode: "auto",
+      manualRequested: false,
+      streamWhileThinking: true,
+      streamStyle: "complete",
+      isExpanded: true,
+    });
+
+    assert.deepEqual(streamingPlan.missingCompletedIndices, []);
+    assert.equal(streamingPlan.shouldTranslateActive, false);
+
+    const completePlan = planIncrementalTranslation({
+      rawText: text,
+      phase: "complete",
+      profileFingerprint: fp,
+      cache,
+      lastRequestedActiveLength: 0,
+      mode: "auto",
+      manualRequested: false,
+      streamWhileThinking: true,
+      streamStyle: "complete",
+      isExpanded: true,
+    });
+
+    assert.deepEqual(completePlan.missingCompletedIndices, [0, 1]);
+    assert.equal(completePlan.shouldTranslateActive, false);
+  });
+});
+
 describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
-  it("locks completed paragraphs and debounces growing active tail with 80-char threshold", () => {
+  it("locks completed paragraphs and debounces growing active tail with 80-char threshold in live mode", () => {
     assert.equal(DEFAULT_MIN_ACTIVE_DELTA, 80);
 
     const cache = new ClientTranslationCache(32);
@@ -114,6 +201,7 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: true,
+      streamStyle: "live",
       isExpanded: true,
       translateCollapsed: false,
     });
@@ -140,6 +228,7 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: true,
+      streamStyle: "live",
       isExpanded: true,
       translateCollapsed: false,
     });
@@ -158,6 +247,7 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       mode: "auto",
       manualRequested: false,
       streamWhileThinking: true,
+      streamStyle: "live",
       isExpanded: true,
       translateCollapsed: false,
     });

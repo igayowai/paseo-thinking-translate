@@ -41,13 +41,18 @@ import {
   type ExpansionMode,
   type ProviderKind,
   type ProviderPreset,
+  type StreamStyle,
   type TargetLanguage,
   type TranslationMode,
   type TranslationSettingsValues,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
 import { syncSettingsSnapshot } from "./settings-store.ts";
-import { computeCacheHitRate, formatBytes } from "./translation-plan.ts";
+import {
+  computeCacheHitRate,
+  formatBytes,
+  resolveEffectiveStreamStyle,
+} from "./translation-plan.ts";
 import { clearClientTranslationCache } from "./use-thinking-translation.ts";
 import { useVividCompatStatus } from "./vivid-compat.ts";
 
@@ -414,6 +419,18 @@ function ReadySettingsContent({
     [],
   );
 
+  const streamStyleOptions = useMemo(
+    () =>
+      [
+        { value: "paragraph", label: t("settings.general.streamStyleParagraph") },
+        { value: "complete", label: t("settings.general.streamStyleComplete") },
+        { value: "live", label: t("settings.general.streamStyleLive") },
+      ] as const,
+    [t],
+  );
+
+  const effectiveStreamStyle = resolveEffectiveStreamStyle(settings.values);
+
   const debounceOptions = useMemo(() => {
     const currentStr = String(settings.values.streamDebounceMs);
     const values = DEBOUNCE_PRESETS.includes(currentStr as (typeof DEBOUNCE_PRESETS)[number])
@@ -634,19 +651,25 @@ function ReadySettingsContent({
             disabled={settings.saving}
             onValueChange={(skipSameLanguage) => void saveImmediate({ skipSameLanguage })}
           />
-          <SettingsSwitch
-            label={t("settings.general.streamWhileThinkingLabel")}
-            hint={t("settings.general.streamWhileThinkingHint")}
-            value={settings.values.streamWhileThinking}
+          <SettingsSelect<StreamStyle>
+            label={t("settings.general.streamStyleLabel")}
+            hint={t("settings.general.streamStyleHint")}
+            value={effectiveStreamStyle}
+            options={streamStyleOptions}
             disabled={settings.saving}
-            onValueChange={(streamWhileThinking) => void saveImmediate({ streamWhileThinking })}
+            onValueChange={(streamStyle) =>
+              void saveImmediate({
+                streamStyle,
+                streamWhileThinking: streamStyle !== "complete",
+              })
+            }
           />
           <SettingsSelect
             label={t("settings.general.streamDebounceLabel")}
             hint={t("settings.general.streamDebounceHint")}
             value={String(settings.values.streamDebounceMs)}
             options={debounceOptions}
-            disabled={settings.saving || !settings.values.streamWhileThinking}
+            disabled={settings.saving || effectiveStreamStyle !== "live"}
             onValueChange={(value) => {
               const parsed = Number.parseInt(value, 10);
               if (Number.isInteger(parsed)) {

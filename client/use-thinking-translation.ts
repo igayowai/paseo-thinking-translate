@@ -18,6 +18,7 @@ import {
   computeProfileFingerprint,
   extractCacheProfile,
   planIncrementalTranslation,
+  resolveEffectiveStreamStyle,
   shouldAllowUpstreamTranslation,
 } from "./translation-plan.ts";
 
@@ -393,6 +394,19 @@ export function useThinkingTranslation({
     trimmedText.length > 0 &&
     (!everStreamedRef.current || !hasIncrementalHistory);
 
+  const effectiveStreamStyle = resolveEffectiveStreamStyle(settings);
+  const allowLiveDeltas = effectiveStreamStyle === "live";
+
+  // If the user switches away from live mode mid-stream, clear active tail & partial delta buffers
+  useEffect(() => {
+    if (!allowLiveDeltas) {
+      clearActiveTailState();
+      liveCompletedRef.current.clear();
+      liveWholeTextRef.current = "";
+      bumpNow();
+    }
+  }, [allowLiveDeltas, clearActiveTailState, bumpNow]);
+
   const allowUpstream = shouldAllowUpstreamTranslation({
     mode: settings.mode,
     manualRequested,
@@ -432,6 +446,7 @@ export function useThinkingTranslation({
           },
           {
             onDelta: (fullText) => {
+              if (!allowLiveDeltas) return;
               liveWholeTextRef.current = fullText;
               scheduleThrottledBump(fullText);
             },
@@ -533,6 +548,7 @@ export function useThinkingTranslation({
       mode: settings.mode,
       manualRequested,
       streamWhileThinking: settings.streamWhileThinking,
+      streamStyle: effectiveStreamStyle,
       isExpanded,
       translateCollapsed: settings.translateCollapsed,
     });
@@ -559,6 +575,7 @@ export function useThinkingTranslation({
         },
         {
           onDelta: (fullText) => {
+            if (!allowLiveDeltas) return;
             liveCompletedRef.current.set(key, fullText);
             if (
               index === plan.completed.length - 1 &&
@@ -691,6 +708,8 @@ export function useThinkingTranslation({
     settings.mode,
     settings.targetLanguage,
     settings.streamWhileThinking,
+    effectiveStreamStyle,
+    allowLiveDeltas,
     settings.streamDebounceMs,
     settings.translateCollapsed,
     isExpanded,
@@ -832,7 +851,7 @@ export function useThinkingTranslation({
       status = assembled.allSkipped ? "skipped" : "done";
     } else if (
       isBusy ||
-      (phase === "streaming" && allowUpstream && settings.streamWhileThinking)
+      (phase === "streaming" && allowUpstream && effectiveStreamStyle !== "complete")
     ) {
       status = assembled.hasAnyTranslation ? "streaming" : "translating";
     } else {
@@ -858,7 +877,7 @@ export function useThinkingTranslation({
     completedKeys,
     phase,
     allowUpstream,
-    settings.streamWhileThinking,
+    effectiveStreamStyle,
     checkingCache,
     error,
     renderTick,

@@ -48,6 +48,10 @@ export const EXPANSION_MODES = ["auto", "latest", "never", "always"] as const;
 export const ExpansionModeSchema = z.enum(EXPANSION_MODES);
 export type ExpansionMode = z.infer<typeof ExpansionModeSchema>;
 
+export const STREAM_STYLES = ["paragraph", "complete", "live"] as const;
+export const StreamStyleSchema = z.enum(STREAM_STYLES);
+export type StreamStyle = z.infer<typeof StreamStyleSchema>;
+
 export interface ProviderPreset {
   readonly id: string;
   readonly label: string;
@@ -181,6 +185,7 @@ export const translationSettingsSchema = z.object({
   translateCollapsed: z.boolean().default(false),
   respectVividFold: z.boolean().default(true),
   skipSameLanguage: z.boolean().default(true),
+  streamStyle: StreamStyleSchema.default("paragraph"),
   streamWhileThinking: z.boolean().default(true),
   streamDebounceMs: z.number().int().min(200).max(5000).default(1000),
   showComposerToggle: z.boolean().default(true),
