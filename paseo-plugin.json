@@ -1,15 +1,19 @@
 {
   "id": "paseo-thinking-translate",
   "name": "Thinking Translate",
-  "description": "Translates agent reasoning blocks in real time with streaming incremental updates, smart language detection, persistent caching, and bilingual view switching.",
-  "media": [],
+  "description": "Translates agent reasoning blocks with paragraph-stable display, smart language detection, persistent caching, bilingual view switching, and Vivid Activity slot integration.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/preview-timeline.png",
+    "assets/preview-settings.png"
+  ],
   "requirements": {
     "paseo": ">=0.17.1"
   },
   "translations": {
     "zh-CN": {
       "name": "思考翻译",
-      "description": "实时翻译 Agent 思考过程，支持流式增量译文、智能语言检测跳过、本地持久化缓存以及译文/双语/原文视图切换。"
+      "description": "翻译 Agent 思考过程，支持段落稳定呈现、同语种智能跳过、本地持久化缓存、译文/双语/原文切换及 Vivid Activity 插槽集成。"
     }
   }
 }

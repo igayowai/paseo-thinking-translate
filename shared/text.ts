@@ -154,6 +154,46 @@ export function normalizeReasoningMarkdown(rawText: string): string {
   return out.join("\n");
 }
 
+/**
+ * Collapses stray blank lines outside fenced code blocks inside a single translated paragraph.
+ * Keeps single-paragraph translations strictly 1:1 with source paragraphs so downstream renderers
+ * (such as Vivid Activity's numbered step list) do not split one step into multiple steps.
+ */
+export function collapseStrayParagraphBreaks(rawText: string): string {
+  const normalized = rawText.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return "";
+
+  const lines = normalized.split("\n");
+  const out: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = FENCE_RE.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const char = marker[0] as "`" | "~";
+      if (fenceChar === null) {
+        fenceChar = char;
+        fenceLen = marker.length;
+      } else if (fenceChar === char && marker.length >= fenceLen && line.trim() === marker) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (fenceChar === null && line.trim() === "") {
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  return out.join("\n").trim();
+}
+
 const REASONING_KEY_SAMPLE = 64 * 1024;
 
 function fnv1aUtf16(text: string): string {

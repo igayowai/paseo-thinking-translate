@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  collapseStrayParagraphBreaks,
   extractPreviewLine,
   normalizeReasoningMarkdown,
   partitionStreamingParagraphs,
@@ -480,6 +481,106 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
     assert.equal(completed.allSkipped, false);
   });
 
+  it("preserves exact 21-step 1:1 alignment even when a translated paragraph contains stray blank lines", () => {
+    const cache = new ClientTranslationCache(64);
+    const fp = computeProfileFingerprint(BASE_PROFILE);
+    const completedKeys: string[] = [];
+
+    for (let i = 0; i < 21; i += 1) {
+      const key = buildParagraphCacheKey(fp, `Step ${i + 1}`);
+      completedKeys.push(key);
+      const translatedText =
+        i === 4
+          ? "**第五步检查**\n- 检查配置\n- 核对日志\n\n因此需要继续排查。"
+          : `**第 ${i + 1} 步**\n完成该步骤分析。`;
+      cache.set(key, {
+        translatedText,
+        skipped: false,
+        fromCache: false,
+      });
+    }
+
+    const assembled = assembleDisplayTranslation({
+      completedKeys,
+      activeKey: null,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "",
+      liveActiveParagraphIndex: null,
+    });
+
+    const split = splitReasoningParagraphs(assembled.text);
+    assert.equal(split.paragraphs.length, 21);
+    assert.ok(split.paragraphs[4].includes("**第五步检查**"));
+    assert.ok(split.paragraphs[4].includes("因此需要继续排查。"));
+  });
+
+  it("gates out-of-order concurrent completions while earlier paragraphs are in flight", () => {
+    const cache = new ClientTranslationCache(32);
+    const fp = computeProfileFingerprint(BASE_PROFILE);
+    const k0 = buildParagraphCacheKey(fp, "Para 0");
+    const k1 = buildParagraphCacheKey(fp, "Para 1");
+    const kActive = buildParagraphCacheKey(fp, "Para 2 active");
+
+    // k1 returns before k0; k0 is still in flight
+    cache.set(k1, {
+      translatedText: "第二段译文",
+      skipped: false,
+      fromCache: false,
+    });
+    const inFlight = new Set([k0]);
+
+    const whileK0InFlight = assembleDisplayTranslation({
+      completedKeys: [k0, k1],
+      activeKey: kActive,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "第三段实时译文",
+      activeFallbackText: "",
+      liveActiveParagraphIndex: 2,
+      inFlightCompletedKeys: inFlight,
+    });
+    assert.equal(whileK0InFlight.text, "");
+    assert.equal(whileK0InFlight.hasAnyTranslation, false);
+
+    // Once k0 finishes and leaves inFlight, output is strictly ordered [k0, k1]
+    inFlight.delete(k0);
+    cache.set(k0, {
+      translatedText: "第一段译文",
+      skipped: false,
+      fromCache: false,
+    });
+
+    const afterK0Done = assembleDisplayTranslation({
+      completedKeys: [k0, k1],
+      activeKey: null,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "",
+      liveActiveParagraphIndex: null,
+      inFlightCompletedKeys: inFlight,
+    });
+    assert.equal(afterK0Done.text, "第一段译文\n\n第二段译文");
+    assert.equal(afterK0Done.hasAnyTranslation, true);
+
+    // If k0 failed (removed from cache and no longer in flight), k1 is NOT blocked
+    cache.delete(k0);
+    const afterK0Failed = assembleDisplayTranslation({
+      completedKeys: [k0, k1],
+      activeKey: null,
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "",
+      liveActiveParagraphIndex: null,
+      inFlightCompletedKeys: inFlight,
+    });
+    assert.equal(afterK0Failed.text, "第二段译文");
+    assert.equal(afterK0Failed.hasAnyTranslation, true);
+  });
+
   it("detects when all segments are skipped as same-language", () => {
     const cache = new ClientTranslationCache(32);
     const fp = computeProfileFingerprint(BASE_PROFILE);
@@ -529,6 +630,30 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
 });
 
 describe("shared/text.ts Markdown normalization, fold keys, splitting, and preview", () => {
+  it("collapses stray blank lines outside code fences while keeping fenced code blocks and bold titles intact", () => {
+    const raw = [
+      "**分析构建日志**",
+      "- 第一项检查",
+      "- 第二项检查",
+      "",
+      "```ts",
+      "const x = 1;",
+      "",
+      "const y = 2;",
+      "```",
+      "",
+      "综上可以确定根因。",
+    ].join("\n");
+
+    const collapsed = collapseStrayParagraphBreaks(raw);
+    assert.equal(splitReasoningParagraphs(collapsed).paragraphs.length, 1);
+    assert.ok(collapsed.includes("**分析构建日志**"));
+    assert.ok(collapsed.includes("const x = 1;\n\nconst y = 2;"));
+    assert.ok(collapsed.includes("- 第二项检查\n```ts"));
+    assert.ok(collapsed.includes("```\n综上可以确定根因。"));
+    assert.equal(collapseStrayParagraphBreaks("   \n\n  "), "");
+  });
+
   it("repairs CommonMark CJK bold punctuation boundaries while preserving code fences", () => {
     const input = [
       "**检查状态（第一步）**接下来阅读代码。",

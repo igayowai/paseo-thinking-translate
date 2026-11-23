@@ -834,6 +834,7 @@ export function useThinkingTranslation({
       liveActiveText: liveActiveTextRef.current,
       activeFallbackText: activeFallbackRef.current,
       liveActiveParagraphIndex: liveActiveParagraphIndexRef.current,
+      inFlightCompletedKeys: completedInFlightRef.current,
     });
 
     const isBusy =

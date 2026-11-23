@@ -6,7 +6,9 @@ import type {
   TranslationMode,
   TranslationSettingsValues,
 } from "../shared/settings.ts";
-import { partitionStreamingParagraphs } from "../shared/text.ts";
+import { collapseStrayParagraphBreaks, partitionStreamingParagraphs } from "../shared/text.ts";
+
+type KeyString = string;
 
 export interface TranslationCacheProfile {
   readonly targetLanguage: TargetLanguage;
@@ -269,10 +271,14 @@ export function planIncrementalTranslation(input: {
 
 /**
  * Joins locked completed paragraph translations with live streaming deltas and tail fallbacks.
- * Enforces two invariants:
- * 1. Cross-paragraph non-duplication: live/fallback tail text is only attached when
+ * Enforces four invariants:
+ * 1. Single-paragraph integrity: collapses stray blank lines outside code fences in each segment
+ *    so joined output stays strictly 1:1 with source reasoning paragraphs/steps.
+ * 2. In-order prefix gating: if an earlier completed paragraph is still in flight, stops before
+ *    emitting later paragraphs so step numbers never jump out of order.
+ * 3. Cross-paragraph non-duplication: live/fallback tail text is only attached when
  *    `liveActiveParagraphIndex` matches the active paragraph slot (or the finalizing tail slot).
- * 2. Monotonic non-shrinking display: when refreshing a tail that already has a fallback,
+ * 4. Monotonic non-shrinking display: when refreshing a tail that already has a fallback,
  *    keep showing the fallback until the new live text is at least as long.
  */
 export function assembleDisplayTranslation(input: {
@@ -283,6 +289,7 @@ export function assembleDisplayTranslation(input: {
   readonly liveActiveText: string;
   readonly activeFallbackText: string;
   readonly liveActiveParagraphIndex?: number | null;
+  readonly inFlightCompletedKeys?: Pick<ReadonlySet<KeyString>, "has">;
 }): AssembledTranslation {
   const pieces: string[] = [];
   let hasAnyTranslation = false;
@@ -290,79 +297,78 @@ export function assembleDisplayTranslation(input: {
   let allFromCache = true;
   let countedPieces = 0;
 
+  const pushPiece = (rawText: string, skipped: boolean, fromCache: boolean): boolean => {
+    const normalized = collapseStrayParagraphBreaks(rawText);
+    if (!normalized) return false;
+    pieces.push(normalized);
+    hasAnyTranslation = true;
+    countedPieces += 1;
+    if (!skipped) allSkipped = false;
+    if (!fromCache) allFromCache = false;
+    return true;
+  };
+
+  let blockedByInFlight = false;
+
   for (const key of input.completedKeys) {
     const cached = input.cache.get(key);
     if (cached) {
-      pieces.push(cached.translatedText);
-      hasAnyTranslation = true;
-      countedPieces += 1;
-      if (!cached.skipped) allSkipped = false;
-      if (!cached.fromCache) allFromCache = false;
+      pushPiece(cached.translatedText, cached.skipped, cached.fromCache);
       continue;
     }
     const live = input.liveCompletedByKey.get(key);
-    if (live && live.trim().length > 0) {
-      pieces.push(live);
-      hasAnyTranslation = true;
-      countedPieces += 1;
-      allSkipped = false;
-      allFromCache = false;
+    if (live && pushPiece(live, false, false)) {
+      continue;
+    }
+    if (input.inFlightCompletedKeys?.has(key)) {
+      blockedByInFlight = true;
+      break;
     }
   }
 
   const liveTrimmed = input.liveActiveText.trim();
   const fallbackTrimmed = input.activeFallbackText.trim();
 
-  if (input.activeKey) {
-    const cachedActive = input.cache.get(input.activeKey);
-    if (cachedActive) {
-      pieces.push(cachedActive.translatedText);
-      hasAnyTranslation = true;
-      countedPieces += 1;
-      if (!cachedActive.skipped) allSkipped = false;
-      if (!cachedActive.fromCache) allFromCache = false;
-    } else {
-      const indexMatchesActiveSlot =
-        input.liveActiveParagraphIndex === undefined ||
-        input.liveActiveParagraphIndex === input.completedKeys.length;
-      if (indexMatchesActiveSlot) {
-        let chosenTail = "";
-        if (liveTrimmed.length > 0 && fallbackTrimmed.length > 0) {
-          chosenTail =
-            input.liveActiveText.length >= input.activeFallbackText.length
-              ? input.liveActiveText
-              : input.activeFallbackText;
-        } else if (liveTrimmed.length > 0) {
-          chosenTail = input.liveActiveText;
-        } else if (fallbackTrimmed.length > 0) {
-          chosenTail = input.activeFallbackText;
-        }
+  if (!blockedByInFlight) {
+    if (input.activeKey) {
+      const cachedActive = input.cache.get(input.activeKey);
+      if (cachedActive) {
+        pushPiece(cachedActive.translatedText, cachedActive.skipped, cachedActive.fromCache);
+      } else {
+        const indexMatchesActiveSlot =
+          input.liveActiveParagraphIndex === undefined ||
+          input.liveActiveParagraphIndex === input.completedKeys.length;
+        if (indexMatchesActiveSlot) {
+          let chosenTail = "";
+          if (liveTrimmed.length > 0 && fallbackTrimmed.length > 0) {
+            chosenTail =
+              input.liveActiveText.length >= input.activeFallbackText.length
+                ? input.liveActiveText
+                : input.activeFallbackText;
+          } else if (liveTrimmed.length > 0) {
+            chosenTail = input.liveActiveText;
+          } else if (fallbackTrimmed.length > 0) {
+            chosenTail = input.activeFallbackText;
+          }
 
-        if (chosenTail.trim().length > 0) {
-          pieces.push(chosenTail);
-          hasAnyTranslation = true;
-          countedPieces += 1;
-          allSkipped = false;
-          allFromCache = false;
+          if (chosenTail.trim().length > 0) {
+            pushPiece(chosenTail, false, false);
+          }
         }
       }
-    }
-  } else if (
-    input.completedKeys.length > 0 &&
-    pieces.length < input.completedKeys.length &&
-    fallbackTrimmed.length > 0
-  ) {
-    // When transitioning from streaming -> complete, only reuse the tail fallback
-    // if it belongs to the exact final paragraph now waiting to complete.
-    const indexMatchesFinalSlot =
-      input.liveActiveParagraphIndex === undefined ||
-      input.liveActiveParagraphIndex === input.completedKeys.length - 1;
-    if (indexMatchesFinalSlot) {
-      pieces.push(input.activeFallbackText);
-      hasAnyTranslation = true;
-      countedPieces += 1;
-      allSkipped = false;
-      allFromCache = false;
+    } else if (
+      input.completedKeys.length > 0 &&
+      pieces.length < input.completedKeys.length &&
+      fallbackTrimmed.length > 0
+    ) {
+      // When transitioning from streaming -> complete, only reuse the tail fallback
+      // if it belongs to the exact final paragraph now waiting to complete.
+      const indexMatchesFinalSlot =
+        input.liveActiveParagraphIndex === undefined ||
+        input.liveActiveParagraphIndex === input.completedKeys.length - 1;
+      if (indexMatchesFinalSlot) {
+        pushPiece(input.activeFallbackText, false, false);
+      }
     }
   }
 

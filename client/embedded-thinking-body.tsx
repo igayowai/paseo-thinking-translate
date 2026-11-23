@@ -133,7 +133,7 @@ export function EmbeddedThinkingBody({
           alignItems: "center",
           justifyContent: "space-between",
           gap: layout.compact ? 6 : 8,
-          paddingHorizontal: 7,
+          paddingHorizontal: 8,
           paddingVertical: 4,
           backgroundColor: theme.colors.surface1,
           borderBottomWidth: 1,
@@ -142,7 +142,7 @@ export function EmbeddedThinkingBody({
         toolbarLeft: {
           flexDirection: "row",
           alignItems: "center",
-          gap: 5,
+          gap: 8,
           flexShrink: 1,
           minWidth: 0,
         },
@@ -154,8 +154,14 @@ export function EmbeddedThinkingBody({
         statusRow: {
           flexDirection: "row",
           alignItems: "center",
-          gap: 5,
+          gap: 8,
           minWidth: 0,
+        },
+        iconRail: {
+          width: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
         },
         statusText: {
           color: theme.colors.foregroundMuted,
@@ -237,7 +243,7 @@ export function EmbeddedThinkingBody({
           color: theme.colors.foregroundMuted,
           fontSize: 11,
           fontWeight: "500",
-          paddingHorizontal: 7,
+          paddingHorizontal: 8,
           paddingTop: 6,
         },
         bilingualOriginal: {
@@ -245,7 +251,7 @@ export function EmbeddedThinkingBody({
           opacity: 0.72,
         },
         errorWrap: {
-          paddingHorizontal: 7,
+          paddingHorizontal: 8,
           paddingTop: 8,
         },
         errorBanner: {
@@ -302,14 +308,18 @@ export function EmbeddedThinkingBody({
         <View style={styles.toolbarLeft}>
           {isTranslating ? (
             <View style={styles.statusRow}>
-              <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
+              <View style={styles.iconRail}>
+                <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
+              </View>
               <Text style={styles.statusText} numberOfLines={1}>
                 {phase === "streaming" ? t("card.titleStreaming") : t("card.titleTranslating")}
               </Text>
             </View>
           ) : translation.skipped ? (
             <View style={styles.statusRow}>
-              <Icon name="Languages" size={11} color={theme.colors.foregroundMuted} />
+              <View style={styles.iconRail}>
+                <Icon name="Languages" size={11} color={theme.colors.foregroundMuted} />
+              </View>
               <Text style={styles.statusText} numberOfLines={1}>
                 {t("card.badgeSameLanguage")}
               </Text>
@@ -326,7 +336,9 @@ export function EmbeddedThinkingBody({
             </Pressable>
           ) : (
             <View style={styles.statusRow}>
-              <Icon name="Languages" size={11} color={theme.colors.foregroundMuted} />
+              <View style={styles.iconRail}>
+                <Icon name="Languages" size={11} color={theme.colors.foregroundMuted} />
+              </View>
               <Text style={styles.statusText} numberOfLines={1}>
                 {viewLabels[effectiveDisplayMode]}
               </Text>

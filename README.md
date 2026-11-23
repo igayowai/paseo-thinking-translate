@@ -1,0 +1,41 @@
+# Paseo Thinking Translate
+
+A Paseo plugin (`>=0.17.1`) that translates agent reasoning (`thought` / `reasoning`) blocks into your chosen target language across desktop, web, iOS, and Android.
+
+## Features
+
+- **Stable paragraph translation**: Translates settled paragraphs once and commits completed translations cleanly without token-by-token jitter or mid-paragraph rewrites (`paragraph` default, plus `complete` and `live` modes).
+- **Zero-cost collapsed state**: Collapsed reasoning blocks never fire upstream API requests by default; they perform a silent local cache lookup and translate on demand when expanded.
+- **Multi-provider daemon backend**: Supports OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, SiliconFlow with adapted `tencent/Hunyuan-MT-7B` prompt formatting, Ollama, LM Studio), Anthropic, Google Gemini, and an unofficial free Google Translate GTX endpoint.
+- **Smart language detection**: Strips fenced code blocks, inline code, URLs, and file paths before checking whether the prose is already in your target language.
+- **Two-tier caching & coalescing**: 500-entry in-memory LRU + 1,000-entry atomic disk cache (`0600`), in-flight request coalescing, concurrency limiting, and exponential backoff retries.
+- **Private credential storage**: API keys are saved daemon-side in `~/.paseo/plugin-data/paseo-thinking-translate/secrets.json` (`0600`) or read from a configured daemon environment variable. Raw keys are never written to shared plugin settings or logs.
+- **Vivid Activity integration**: Respects Vivid Activity turn folding and thinking expansion preferences, and seamlessly integrates into Vivid Activity's `paseo.vividActivity.reasoningBodySlot.v1` slot to preserve native headers, timers, and numbered step rails.
+- **Cross-platform & bilingual**: 100% React Native UI primitives using Paseo theme tokens and native `en` / `zh-CN` translations.
+
+## Installation
+
+Install directly from GitHub:
+
+```bash
+paseo plugin add git:kogekiplay/paseo-thinking-translate
+```
+
+Or install from a local clone:
+
+```bash
+git clone https://github.com/kogekiplay/paseo-thinking-translate.git
+paseo plugin install /absolute/path/to/paseo-thinking-translate
+```
+
+## Development
+
+```bash
+npm install
+npm run typecheck
+npm test
+```
+
+## License
+
+MIT
