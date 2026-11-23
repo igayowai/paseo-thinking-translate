@@ -1,10 +1,15 @@
 import type { TranslationSkipReason } from "../shared/contracts.ts";
-import type {
-  ProviderKind,
-  StreamStyle,
-  TargetLanguage,
-  TranslationMode,
-  TranslationSettingsValues,
+import {
+  canonicalCredentialDestination,
+  defaultBaseUrlForProvider,
+  defaultEnvVarForDestination,
+  isLocalEndpointUrl,
+  PROVIDER_PRESETS,
+  type ProviderKind,
+  type StreamStyle,
+  type TargetLanguage,
+  type TranslationMode,
+  type TranslationSettingsValues,
 } from "../shared/settings.ts";
 import { collapseStrayParagraphBreaks, partitionStreamingParagraphs } from "../shared/text.ts";
 
@@ -393,4 +398,58 @@ export function computeCacheHitRate(hits: number, misses: number): number | null
   const total = hits + misses;
   if (total <= 0) return null;
   return Math.round((hits / total) * 100);
+}
+
+/**
+ * Mirrors server-side keyless endpoint rules: only google-free or a local openai-compatible
+ * endpoint can run without an API key.
+ */
+export function isEndpointKeyless(provider: ProviderKind, baseUrl: string): boolean {
+  return (
+    provider === "google-free" ||
+    (provider === "openai-compatible" && isLocalEndpointUrl(baseUrl))
+  );
+}
+
+/**
+ * Prevents carrying a stale preset default environment variable name (such as OPENAI_API_KEY)
+ * across to an unrelated custom endpoint when editing Base URL or switching Provider.
+ */
+export function resolveApiKeyEnvVarForEndpointChange(input: {
+  readonly currentEnvVar: string;
+  readonly nextProvider: ProviderKind;
+  readonly nextBaseUrl: string;
+  readonly fillPresetDefault?: boolean;
+}): string {
+  if (input.nextProvider === "google-free") {
+    return "";
+  }
+
+  const effectiveUrl = input.nextBaseUrl.trim() || defaultBaseUrlForProvider(input.nextProvider);
+  const nextDestination = canonicalCredentialDestination(input.nextProvider, effectiveUrl);
+  const nextPresetEnvVar = defaultEnvVarForDestination(input.nextProvider, effectiveUrl);
+  const trimmedEnvVar = input.currentEnvVar.trim();
+
+  if (!trimmedEnvVar) {
+    return input.fillPresetDefault && nextPresetEnvVar ? nextPresetEnvVar : "";
+  }
+
+  const matchedPreset = PROVIDER_PRESETS.find((preset) => preset.apiKeyEnvVar === trimmedEnvVar);
+  if (!matchedPreset) {
+    return input.currentEnvVar;
+  }
+
+  const presetDestination = canonicalCredentialDestination(
+    matchedPreset.provider,
+    matchedPreset.baseUrl,
+  );
+  if (nextDestination && nextDestination === presetDestination) {
+    return trimmedEnvVar;
+  }
+
+  if (input.fillPresetDefault && nextPresetEnvVar) {
+    return nextPresetEnvVar;
+  }
+
+  return "";
 }

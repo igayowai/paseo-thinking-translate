@@ -232,7 +232,8 @@ function llmRequest(input: ProviderRequest): { url: URL; init: RequestInit } {
   let body: object;
   switch (input.provider) {
     case "openai-compatible":
-      if (!url.pathname.endsWith("/chat/completions")) url.pathname = `${url.pathname.replace(/\/$/, "")}/chat/completions`;
+      url.pathname = url.pathname.replace(/\/+$/, "");
+      if (!url.pathname.endsWith("/chat/completions")) url.pathname = `${url.pathname}/chat/completions`;
       if (input.apiKey) headers.authorization = `Bearer ${input.apiKey}`;
       body = isHunyuanMtModel(input.model)
         ? {

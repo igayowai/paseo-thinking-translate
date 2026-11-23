@@ -12,6 +12,8 @@ When Vivid Activity is installed, Thinking Translate respects its fold settings 
 
 Requires Paseo 0.17.1 or later. Works on desktop, web, iOS, and Android clients.
 
+By default, Thinking Translate is enabled in automatic mode targeting the default OpenAI endpoint (`https://api.openai.com/v1`) with `OPENAI_API_KEY`. If the daemon environment already defines `OPENAI_API_KEY`, automatic translation can start immediately when a reasoning block is expanded without additional setup; otherwise, no upstream translation requests are sent until you configure credentials, switch providers, or disable automatic mode.
+
 Open Settings > Plugins > Thinking Translate (or run `/think-translate settings` in the composer) to configure a translation backend:
 
 - OpenAI-compatible endpoints (default): works with OpenAI, DeepSeek, OpenRouter, SiliconFlow (including `tencent/Hunyuan-MT-7B` with adapted prompt formatting), Ollama, LM Studio, or any compatible proxy. Built-in presets fill the base URL, default model, and environment variable name.
@@ -19,7 +21,7 @@ Open Settings > Plugins > Thinking Translate (or run `/think-translate settings`
 - Google Gemini API: sends requests to the Gemini streaming endpoint with `x-goog-api-key`.
 - Google Translate (free): uses the unofficial Google Translate GTX endpoint with no API key required for quick testing.
 
-API keys are stored only on the daemon host in a local file with owner-only permissions (`~/.paseo/plugin-data/paseo-thinking-translate/secrets.json`), or read from a daemon environment variable you configure (such as `OPENAI_API_KEY`). Raw keys are never written to shared plugin settings, returned to clients, or printed to logs. Loopback endpoints such as `http://127.0.0.1:11434/v1` do not require an API key.
+API keys are stored only on the daemon host in a local file with owner-only permissions (`~/.paseo/plugin-data/paseo-thinking-translate/secrets.json`), or read from a daemon environment variable bound to the approved endpoint. Each stored API key and daemon environment variable is strictly tied to its configured provider and normalized base URL: changing the endpoint never reuses a stored key or environment credential from another destination, and testing an unsaved destination never attaches an existing stored key or daemon environment variable (it either tests without a key for local loopback / Google Translate Free, or uses a credential explicitly entered for that destination). Raw keys are never written to shared plugin settings, returned to clients, or printed to logs. Loopback endpoints such as `http://127.0.0.1:11434/v1` do not require an API key.
 
 ## Capabilities and settings
 

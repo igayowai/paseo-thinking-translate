@@ -17,7 +17,9 @@ import {
   computeProfileFingerprint,
   DEFAULT_MIN_ACTIVE_DELTA,
   formatBytes,
+  isEndpointKeyless,
   planIncrementalTranslation,
+  resolveApiKeyEnvVarForEndpointChange,
   resolveEffectiveStreamStyle,
   shouldAllowUpstreamTranslation,
   shouldTriggerActiveTailTranslation,
@@ -728,5 +730,82 @@ describe("shared/text.ts Markdown normalization, fold keys, splitting, and previ
     assert.equal(extractPreviewLine("A very long reasoning sentence", 12), "A very long…");
     assert.equal(extractPreviewLine(""), "");
     assert.equal(extractPreviewLine("   "), "");
+  });
+});
+
+describe("endpoint credential isolation helpers", () => {
+  it("clears stale preset envVar when editing Base URL to a custom endpoint", () => {
+    assert.equal(
+      resolveApiKeyEnvVarForEndpointChange({
+        currentEnvVar: "OPENAI_API_KEY",
+        nextProvider: "openai-compatible",
+        nextBaseUrl: "https://custom-proxy.example.com/v1",
+        fillPresetDefault: false,
+      }),
+      "",
+    );
+
+    // Same canonical endpoint (even with /chat/completions suffix) keeps OPENAI_API_KEY
+    assert.equal(
+      resolveApiKeyEnvVarForEndpointChange({
+        currentEnvVar: "OPENAI_API_KEY",
+        nextProvider: "openai-compatible",
+        nextBaseUrl: "https://api.openai.com/v1/chat/completions",
+        fillPresetDefault: false,
+      }),
+      "OPENAI_API_KEY",
+    );
+
+    // Custom user-supplied env var name is preserved when editing custom URL
+    assert.equal(
+      resolveApiKeyEnvVarForEndpointChange({
+        currentEnvVar: "MY_CUSTOM_PROXY_KEY",
+        nextProvider: "openai-compatible",
+        nextBaseUrl: "https://another-proxy.example.com/v1",
+        fillPresetDefault: false,
+      }),
+      "MY_CUSTOM_PROXY_KEY",
+    );
+  });
+
+  it("updates preset default envVar when switching providers and clears for google-free", () => {
+    assert.equal(
+      resolveApiKeyEnvVarForEndpointChange({
+        currentEnvVar: "OPENAI_API_KEY",
+        nextProvider: "anthropic",
+        nextBaseUrl: "https://api.anthropic.com",
+        fillPresetDefault: true,
+      }),
+      "ANTHROPIC_API_KEY",
+    );
+
+    assert.equal(
+      resolveApiKeyEnvVarForEndpointChange({
+        currentEnvVar: "OPENAI_API_KEY",
+        nextProvider: "google-free",
+        nextBaseUrl: "https://translate.googleapis.com",
+        fillPresetDefault: true,
+      }),
+      "",
+    );
+
+    // Switching to Anthropic with a non-default custom URL clears stale OPENAI_API_KEY
+    assert.equal(
+      resolveApiKeyEnvVarForEndpointChange({
+        currentEnvVar: "OPENAI_API_KEY",
+        nextProvider: "anthropic",
+        nextBaseUrl: "https://custom-anthropic.example.com",
+        fillPresetDefault: true,
+      }),
+      "",
+    );
+  });
+
+  it("matches server keyless rules strictly (only google-free or local openai-compatible)", () => {
+    assert.equal(isEndpointKeyless("google-free", "https://translate.googleapis.com"), true);
+    assert.equal(isEndpointKeyless("openai-compatible", "http://127.0.0.1:11434/v1"), true);
+    assert.equal(isEndpointKeyless("openai-compatible", "https://api.openai.com/v1"), false);
+    assert.equal(isEndpointKeyless("anthropic", "http://127.0.0.1:8080"), false);
+    assert.equal(isEndpointKeyless("gemini", "http://localhost:8080"), false);
   });
 });

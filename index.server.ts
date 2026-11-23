@@ -3,11 +3,15 @@ import {
   cacheClearRpc, cacheStatsRpc, compatFoldKeysRpc, compatStatusRpc, credentialClearRpc, credentialSetRpc, credentialStatusRpc,
   translationLookupCacheRpc, translationStreamSubscription, translationTestConnectionRpc, translationTranslateRpc,
 } from "./shared/contracts.ts";
-import { DEFAULT_TRANSLATION_SETTINGS, translationSettings } from "./shared/settings.ts";
+import {
+  canonicalCredentialDestination, defaultBaseUrlForProvider, defaultEnvVarForDestination,
+  DEFAULT_TRANSLATION_SETTINGS, translationSettings,
+  type ProviderKind,
+} from "./shared/settings.ts";
 import { TranslationCache } from "./server/cache.ts";
 import { handleCompatFoldKeys, readVividCompatStatus } from "./server/compat.ts";
 import { CredentialStore } from "./server/credentials.ts";
-import { Translator } from "./server/translator.ts";
+import { isApprovedSavedEnvVar, Translator } from "./server/translator.ts";
 
 export default function contribute(server: PluginServerContext) {
   let settings = DEFAULT_TRANSLATION_SETTINGS;
@@ -32,6 +36,28 @@ export default function contribute(server: PluginServerContext) {
     // Continue with defaults until a valid settings snapshot arrives.
   });
 
+  const credentialTarget = (input: {
+    provider?: ProviderKind;
+    baseUrl?: string;
+    apiKeyEnvVar?: string;
+  }) => {
+    const provider = input.provider ?? settings.provider;
+    const baseUrl = input.baseUrl !== undefined
+      ? input.baseUrl
+      : input.provider !== undefined && provider !== settings.provider
+        ? defaultBaseUrlForProvider(provider)
+        : settings.baseUrl;
+    const apiKeyEnvVar = input.apiKeyEnvVar ?? settings.apiKeyEnvVar;
+    const destination = canonicalCredentialDestination(provider, baseUrl);
+    const allowEnv = Boolean(
+      isApprovedSavedEnvVar(settings, provider, baseUrl, apiKeyEnvVar),
+    );
+    const allowEnvProbe = allowEnv || Boolean(
+      destination && defaultEnvVarForDestination(provider, baseUrl) === apiKeyEnvVar.trim(),
+    );
+    return { provider, baseUrl, apiKeyEnvVar, destination, allowEnv, allowEnvProbe };
+  };
+
   server.handle(translationStreamSubscription, async (input, context) => {
     await ready;
     await translator.streamTranslate(input, { push: (event) => context.push(event), signal: context.signal });
@@ -48,19 +74,25 @@ export default function contribute(server: PluginServerContext) {
     await ready;
     return translator.testConnection(overrides);
   });
-  server.handle(credentialStatusRpc, async ({ apiKeyEnvVar }) => {
+  server.handle(credentialStatusRpc, async ({ apiKeyEnvVar, provider, baseUrl }) => {
     await ready;
-    return credentials.getCredentialStatus(apiKeyEnvVar ?? settings.apiKeyEnvVar);
+    const target = credentialTarget({ apiKeyEnvVar, provider, baseUrl });
+    return credentials.getCredentialStatus(target);
   });
-  server.handle(credentialSetRpc, async ({ apiKey, apiKeyEnvVar }) => {
+  server.handle(credentialSetRpc, async ({ apiKey, apiKeyEnvVar, provider, baseUrl }) => {
     await ready;
-    credentials.setStoredKey(apiKey);
-    return credentials.getCredentialStatus(apiKeyEnvVar ?? settings.apiKeyEnvVar);
+    const target = credentialTarget({ apiKeyEnvVar, provider, baseUrl });
+    if (!target.destination || target.provider === "google-free") {
+      throw new Error("API keys require a valid non-free translation destination.");
+    }
+    credentials.setStoredKey(target.destination, { provider: target.provider, baseUrl: target.baseUrl }, apiKey);
+    return credentials.getCredentialStatus(target);
   });
-  server.handle(credentialClearRpc, async ({ apiKeyEnvVar }) => {
+  server.handle(credentialClearRpc, async ({ apiKeyEnvVar, provider, baseUrl }) => {
     await ready;
-    credentials.clearStoredKey();
-    return credentials.getCredentialStatus(apiKeyEnvVar ?? settings.apiKeyEnvVar);
+    const target = credentialTarget({ apiKeyEnvVar, provider, baseUrl });
+    credentials.clearStoredKey(target.destination);
+    return credentials.getCredentialStatus(target);
   });
   server.handle(cacheStatsRpc, () => cache.getStats());
   server.handle(cacheClearRpc, async () => {

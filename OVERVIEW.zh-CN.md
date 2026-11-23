@@ -12,6 +12,8 @@
 
 需要 Paseo 0.17.1 及以上版本。界面基于跨平台 React Native 组件构建，支持桌面端、网页端、iOS 与 Android。
 
+默认情况下，插件启用自动翻译模式，目标端点为默认 OpenAI 接口（`https://api.openai.com/v1`）并关联环境变量 `OPENAI_API_KEY`。如果宿主机守护进程环境已存在 `OPENAI_API_KEY`，展开思考块时会自动向该默认 OpenAI 端点发起翻译；若未设置该环境变量，则在完成配置前不会发起外部请求。
+
 打开「设置 > 插件 > 思考翻译」（或在输入框运行 `/think-translate settings`）配置翻译服务：
 
 - OpenAI 兼容接口（默认）：支持 OpenAI、DeepSeek、OpenRouter、硅基流动 SiliconFlow（内置 `tencent/Hunyuan-MT-7B` 预设并自动适配混元翻译提示词模板）、Ollama、LM Studio 及各类兼容代理。
@@ -19,7 +21,7 @@
 - Google Gemini 接口：通过 `x-goog-api-key` 请求 Gemini 流式接口。
 - Google 免费翻译：使用非官方 GTX 免密钥端点，适合快速体验。
 
-API 密钥仅保存在宿主机本地私密文件（`~/.paseo/plugin-data/paseo-thinking-translate/secrets.json`，仅当前用户可读写），或读取你指定的守护进程环境变量（如 `OPENAI_API_KEY`）。明文密钥不会写入共享插件设置、不会下发给客户端，也不会输出到日志。本地回环地址（如 `http://127.0.0.1:11434/v1`）无需配置 API 密钥。
+API 密钥仅保存在宿主机本地私密文件（`~/.paseo/plugin-data/paseo-thinking-translate/secrets.json`，仅当前用户可读写），或读取已绑定到批准端点的守护进程环境变量。每个已存储密钥和环境变量凭证均严格绑定其服务商与归一化目标地址：修改端点后绝不会把旧端点的存储密钥或环境变量发送到新地址；对未保存端点执行「测试连接」时，不会附带旧存储密钥或任何守护进程环境变量（仅允许免密钥端点无密钥测试，或使用你专门为该目标端点输入的密钥）。明文密钥不会写入共享插件设置、不会下发给客户端，也不会输出到日志。本地回环地址（如 `http://127.0.0.1:11434/v1`）无需配置 API 密钥。
 
 ## 功能与设置项
 

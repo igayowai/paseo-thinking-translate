@@ -154,6 +154,7 @@ export const translationTestConnectionRpc = defineRpc({
     baseUrl: z.string().trim().max(512).optional(),
     model: z.string().trim().max(256).optional(),
     apiKeyEnvVar: z.string().trim().max(128).optional(),
+    apiKey: z.string().trim().min(1).max(512).optional(),
     targetLanguage: TargetLanguageSchema.optional(),
     timeoutMs: z.number().int().min(1000).max(60000).optional(),
   }),
@@ -161,10 +162,12 @@ export const translationTestConnectionRpc = defineRpc({
 });
 
 export const CredentialStatusSchema = z.object({
+  destination: z.string().nullable(),
   hasStoredKey: z.boolean(),
   maskedHint: z.string().nullable(),
   envVarName: z.string().nullable(),
   envVarPresent: z.boolean(),
+  envVarApproved: z.boolean(),
   effectiveSource: z.enum(["stored", "env", "none"]),
 });
 export type CredentialStatus = z.infer<typeof CredentialStatusSchema>;
@@ -173,6 +176,8 @@ export const credentialStatusRpc = defineRpc({
   name: "credential.status",
   input: z.object({
     apiKeyEnvVar: z.string().trim().max(128).optional(),
+    provider: ProviderKindSchema.optional(),
+    baseUrl: z.string().trim().max(512).optional(),
   }),
   output: CredentialStatusSchema,
 });
@@ -182,6 +187,8 @@ export const credentialSetRpc = defineRpc({
   input: z.object({
     apiKey: z.string().trim().min(1).max(512),
     apiKeyEnvVar: z.string().trim().max(128).optional(),
+    provider: ProviderKindSchema.optional(),
+    baseUrl: z.string().trim().max(512).optional(),
   }),
   output: CredentialStatusSchema,
 });
@@ -190,6 +197,8 @@ export const credentialClearRpc = defineRpc({
   name: "credential.clear",
   input: z.object({
     apiKeyEnvVar: z.string().trim().max(128).optional(),
+    provider: ProviderKindSchema.optional(),
+    baseUrl: z.string().trim().max(512).optional(),
   }),
   output: CredentialStatusSchema,
 });

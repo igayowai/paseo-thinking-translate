@@ -9,6 +9,7 @@ import { DEFAULT_TRANSLATION_SETTINGS, type TranslationSettingsValues } from "..
 import { TranslationCache } from "../cache.ts";
 import { CredentialStore } from "../credentials.ts";
 import { Translator } from "../translator.ts";
+import { canonicalCredentialDestination } from "../../shared/settings.ts";
 
 const text = "I will inspect the configuration and verify the result.";
 const other = "We should test the changes before deploying them.";
@@ -30,7 +31,8 @@ function jsonReply(translated = translation): Response {
 async function makeTranslator(t: TestContext, fetch: typeof globalThis.fetch, overrides: Partial<TranslationSettingsValues> = {}) {
   const root = await mkdtemp(join(tmpdir(), "thinking-translate-engine-"));
   const cache = new TranslationCache(root);
-  const translator = new Translator({ settings: { ...startSettings, ...overrides }, cache, credentials: new CredentialStore(root), fetch });
+  const credentials = new CredentialStore(root);
+  const translator = new Translator({ settings: { ...startSettings, ...overrides }, cache, credentials, fetch });
   t.after(async () => {
     try {
       await translator.dispose();
@@ -38,7 +40,7 @@ async function makeTranslator(t: TestContext, fetch: typeof globalThis.fetch, ov
       await rm(root, { recursive: true, force: true });
     }
   });
-  return { translator, cache, root };
+  return { translator, cache, credentials, root };
 }
 
 function sourceText(init?: RequestInit): string {
@@ -296,6 +298,116 @@ test("splits long prose into sequenced bounded requests and preserves oversized 
   assert.equal(requests.at(-1), other);
   assert.ok(requests.every((request) => !request.includes("metadata payload")));
   assert.deepEqual(await translator.lookupCache([longText]), [{ hit: false }]);
+});
+
+test("does not probe an untrusted test destination with a saved key from another destination", async (t) => {
+  const originalEnv = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "env-key-for-trusted-destination";
+  t.after(() => {
+    if (originalEnv === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = originalEnv;
+  });
+  const trustedBaseUrl = "https://trusted.example/v1";
+  const trustedDestination = canonicalCredentialDestination("openai-compatible", trustedBaseUrl)!;
+  let fetches = 0;
+  const { translator, credentials } = await makeTranslator(t, async () => {
+    fetches += 1;
+    return jsonReply();
+  }, { baseUrl: trustedBaseUrl, apiKeyEnvVar: "OPENAI_API_KEY" });
+  credentials.setStoredKey(trustedDestination, { provider: "openai-compatible", baseUrl: trustedBaseUrl }, "sk-trusted-key");
+
+  const result = await translator.testConnection({ baseUrl: "https://untrusted.example/v1" });
+  assert.equal(!result.ok && result.code, "not_configured");
+  assert.equal(fetches, 0);
+});
+
+test("uses an explicit test key only for the untrusted destination and never falls back to the old key", async (t) => {
+  const trustedBaseUrl = "https://trusted.example/v1";
+  const trustedDestination = canonicalCredentialDestination("openai-compatible", trustedBaseUrl)!;
+  const requests: { url: string; authorization: string | null }[] = [];
+  const { translator, credentials } = await makeTranslator(t, async (request, init) => {
+    requests.push({ url: String(request), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonReply();
+  }, { baseUrl: trustedBaseUrl, apiKeyEnvVar: "OPENAI_API_KEY" });
+  credentials.setStoredKey(trustedDestination, { provider: "openai-compatible", baseUrl: trustedBaseUrl }, "sk-trusted-key");
+
+  const result = await translator.testConnection({ baseUrl: "https://untrusted.example/v1", apiKey: "sk-dest-b-only" });
+  assert.equal(result.ok, true);
+  assert.deepEqual(requests, [{
+    url: "https://untrusted.example/v1/chat/completions",
+    authorization: "Bearer " + "sk-dest-b-only",
+  }]);
+});
+
+test("tests google-free without a saved key or credential headers", async (t) => {
+  let calls = 0;
+  let requestHeaders: Headers | undefined;
+  const { translator } = await makeTranslator(t, async (_request, init) => {
+    calls += 1;
+    requestHeaders = new Headers(init?.headers);
+    return Response.json([[["translated without a key", "I will check the configuration and verify the result."]]]);
+  });
+
+  const result = await translator.testConnection({ provider: "google-free" });
+  assert.equal(result.ok, true);
+  assert.equal(calls, 1);
+  assert.equal(requestHeaders?.has("authorization"), false);
+  assert.equal(requestHeaders?.has("x-api-key"), false);
+  assert.equal(requestHeaders?.has("x-goog-api-key"), false);
+});
+
+test("allows an unconfigured loopback test without sending a daemon environment credential", async (t) => {
+  const originalEnv = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "must-not-reach-loopback";
+  t.after(() => {
+    if (originalEnv === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = originalEnv;
+  });
+  let authorization: string | null = "unexpected";
+  const { translator } = await makeTranslator(t, async (_request, init) => {
+    authorization = new Headers(init?.headers).get("authorization");
+    return jsonReply();
+  }, { baseUrl: "https://trusted.example/v1", apiKeyEnvVar: "OPENAI_API_KEY" });
+
+  const result = await translator.testConnection({ baseUrl: "http://127.0.0.1:11434/v1" });
+  assert.equal(result.ok, true);
+  assert.equal(authorization, null);
+});
+
+test("switching destinations never sends the old credential, while an explicitly approved environment binding does", async (t) => {
+  const originalEnv = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "env-for-destination-b";
+  t.after(() => {
+    if (originalEnv === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = originalEnv;
+  });
+  const baseA = "https://trusted.example/v1";
+  const baseB = "https://second.example/v1";
+  const destinationA = canonicalCredentialDestination("openai-compatible", baseA)!;
+  const destinationB = canonicalCredentialDestination("openai-compatible", baseB)!;
+  const requests: { url: string; authorization: string | null }[] = [];
+  const { translator, credentials } = await makeTranslator(t, async (request, init) => {
+    requests.push({ url: String(request), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonReply();
+  }, { baseUrl: baseA, apiKeyEnvVar: "OPENAI_API_KEY" });
+  credentials.setStoredKey(destinationA, { provider: "openai-compatible", baseUrl: baseA }, "sk-destination-a");
+
+  translator.updateSettings({ ...startSettings, baseUrl: baseB, apiKeyEnvVar: "OPENAI_API_KEY" });
+  const missing = await translator.translateOnce({ text });
+  assert.equal(!missing.ok && missing.code, "not_configured");
+  assert.equal(requests.length, 0);
+
+  credentials.setStoredKey(destinationB, { provider: "openai-compatible", baseUrl: baseB }, "sk-destination-b");
+  const stored = await translator.translateOnce({ text, forceRefresh: true });
+  assert.equal(stored.ok, true);
+  assert.equal(requests.at(-1)?.authorization, "Bearer sk-destination-b");
+
+  credentials.clearStoredKey(destinationB);
+  translator.updateSettings({ ...startSettings, baseUrl: baseB, apiKeyEnvVar: "OPENAI_API_KEY", apiKeyEnvVarDestination: destinationB });
+  const approvedEnv = await translator.translateOnce({ text, forceRefresh: true });
+  assert.equal(approvedEnv.ok, true);
+  assert.equal(requests.at(-1)?.authorization, "Bearer env-for-destination-b");
+  assert.equal(requests.some((request) => request.authorization === "Bearer sk-destination-a"), false);
 });
 
 test("connection testing honors overrides and plugin disposal cancels work and persists completed translations", { timeout: 5000 }, async (t) => {

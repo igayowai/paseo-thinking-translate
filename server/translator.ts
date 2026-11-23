@@ -5,8 +5,9 @@ import type {
   translationLookupCacheRpc, translationTestConnectionRpc,
 } from "../shared/contracts.ts";
 import {
-  defaultBaseUrlForProvider, defaultModelForProvider, PROVIDER_PRESETS,
-  type TargetLanguage, type TranslationSettingsValues,
+  canonicalCredentialDestination, defaultBaseUrlForProvider,
+  defaultModelForProvider, isEnvVarApprovedForDestination, PROVIDER_PRESETS,
+  type ProviderKind, type TargetLanguage, type TranslationSettingsValues,
 } from "../shared/settings.ts";
 import { splitReasoningParagraphs } from "../shared/text.ts";
 import { makeCacheKey, TranslationCache } from "./cache.ts";
@@ -22,6 +23,37 @@ type Success = Extract<TranslationTranslateOutput, { ok: true }>;
 type Failure = Extract<TranslationTranslateOutput, { ok: false }>;
 type ConnectionOverrides = RpcInput<typeof translationTestConnectionRpc>;
 type CacheLookupResults = RpcOutput<typeof translationLookupCacheRpc>["results"];
+
+export function isApprovedSavedEnvVar(
+  savedSettings: TranslationSettingsValues,
+  targetProvider: ProviderKind,
+  targetBaseUrl: string,
+  targetEnvVar: string,
+): boolean {
+  const savedDestination = canonicalCredentialDestination(savedSettings.provider, savedSettings.baseUrl);
+  const targetDestination = canonicalCredentialDestination(targetProvider, targetBaseUrl);
+  return Boolean(
+    savedDestination && targetDestination === savedDestination &&
+    targetEnvVar.trim() === savedSettings.apiKeyEnvVar.trim() &&
+    isEnvVarApprovedForDestination({
+      provider: savedSettings.provider,
+      baseUrl: savedSettings.baseUrl,
+      apiKeyEnvVar: savedSettings.apiKeyEnvVar,
+      approvedDestination: savedSettings.apiKeyEnvVarDestination,
+    }),
+  );
+}
+
+function isLocalLoopbackEndpoint(baseUrl: string): boolean {
+  try {
+    const url = new URL(baseUrl.trim());
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase())
+      : false;
+  } catch {
+    return false;
+  }
+}
 
 // React Native contributes older global AbortSignal types to the shared TypeScript project.
 const NodeAbortSignal = AbortSignal as typeof AbortSignal & { any(signals: AbortSignal[]): AbortSignal };
@@ -283,11 +315,25 @@ export class Translator {
     });
   }
 
-  #providerKey(provider: ProviderRequest["provider"], apiKeyEnvVar: string): string | null {
+  #providerKey(
+    provider: ProviderRequest["provider"],
+    baseUrl: string,
+    destination: string | null,
+    apiKeyEnvVar: string,
+    allowEnv: boolean,
+  ): string | null {
     if (provider === "google-free") return null;
     try {
-      return this.#credentials.resolveApiKey(apiKeyEnvVar);
-    } catch {
+      const apiKey = this.#credentials.resolveApiKey({ destination, apiKeyEnvVar, allowEnv });
+      if (apiKey || !destination || (provider === "openai-compatible" && isLocalLoopbackEndpoint(baseUrl))) return apiKey;
+      throw new TranslationError(
+        "not_configured",
+        allowEnv
+          ? "No API key is configured for this translation destination."
+          : "No API key is approved for this translation destination.",
+      );
+    } catch (error) {
+      if (error instanceof TranslationError) throw error;
       throw new TranslationError("not_configured", "Unable to read the translation API key.");
     }
   }
@@ -295,7 +341,9 @@ export class Translator {
   async #run(shared: SharedTranslation, text: string, targetLanguage: TargetLanguage, settings: TranslationSettingsValues, contextHint?: string): Promise<void> {
     const signal = NodeAbortSignal.any([shared.controller.signal, this.#lifetime.signal]);
     if (signal.aborted) throw cancelled();
-    const apiKey = this.#providerKey(settings.provider, settings.apiKeyEnvVar);
+    const destination = canonicalCredentialDestination(settings.provider, settings.baseUrl);
+    const allowEnv = isApprovedSavedEnvVar(settings, settings.provider, settings.baseUrl, settings.apiKeyEnvVar);
+    const apiKey = this.#providerKey(settings.provider, settings.baseUrl, destination, settings.apiKeyEnvVar, allowEnv);
     const emit = (delta: string) => {
       if (!delta) return;
       if (signal.aborted) throw cancelled();
@@ -366,13 +414,41 @@ export class Translator {
     const provider = overrides.provider ?? settings.provider;
     const changed = provider !== settings.provider;
     const model = overrides.model ?? (changed ? defaultModelForProvider(provider) : settings.model);
-    const baseUrl = overrides.baseUrl ?? (changed ? defaultBaseUrlForProvider(provider) : settings.baseUrl);
+    const requestedBaseUrl = overrides.baseUrl?.trim() ?? "";
+    const baseUrl = requestedBaseUrl || (changed ? defaultBaseUrlForProvider(provider) : settings.baseUrl);
     const defaultEnv = PROVIDER_PRESETS.find((preset) => preset.provider === provider)?.apiKeyEnvVar ?? "";
     const apiKeyEnvVar = overrides.apiKeyEnvVar ?? (changed ? defaultEnv : settings.apiKeyEnvVar);
+    const targetDestination = canonicalCredentialDestination(provider, baseUrl);
+    const savedDestination = canonicalCredentialDestination(settings.provider, settings.baseUrl);
+    const savedDestinationMatches = targetDestination !== null && targetDestination === savedDestination;
+    const allowEnv = savedDestinationMatches && isApprovedSavedEnvVar(settings, provider, baseUrl, apiKeyEnvVar);
     const sampleInput = "I will check the configuration and verify the result.";
     let sampleOutput = "";
     try {
-      const apiKey = this.#providerKey(provider, apiKeyEnvVar);
+      const explicitKey = overrides.apiKey?.trim() || null;
+      let apiKey: string | null;
+      if (provider === "google-free") {
+        apiKey = null;
+      } else if (explicitKey) {
+        apiKey = explicitKey;
+      } else {
+        try {
+          apiKey = this.#credentials.resolveApiKey({ destination: targetDestination, apiKeyEnvVar, allowEnv });
+        } catch {
+          throw new TranslationError("not_configured", "Unable to read the translation API key.");
+        }
+      }
+      if (
+        provider !== "google-free" && !apiKey && targetDestination &&
+        !(provider === "openai-compatible" && isLocalLoopbackEndpoint(baseUrl))
+      ) {
+        throw new TranslationError(
+          "not_configured",
+          savedDestinationMatches
+            ? "Enter an API key for this translation destination."
+            : "Enter an API key for this destination or save the provider configuration first.",
+        );
+      }
       await this.#request({
         provider, baseUrl, model, apiKey, text: sampleInput,
         targetLanguage: overrides.targetLanguage ?? settings.targetLanguage, customPrompt: "", signal: this.#lifetime.signal,

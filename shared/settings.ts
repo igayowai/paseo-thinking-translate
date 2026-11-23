@@ -137,6 +137,54 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
 ] as const;
 
+/**
+ * Canonical credential scope for a provider endpoint. The completion path is
+ * an implementation detail and must not create a second credential scope.
+ */
+export function canonicalCredentialDestination(provider: ProviderKind, baseUrl: string): string | null {
+  if (provider === "google-free") return "google-free:https://translate.googleapis.com";
+  const raw = baseUrl.trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return null;
+  url.search = "";
+  url.hash = "";
+  let pathname = url.pathname.replace(/\/+$/, "");
+  if (provider === "openai-compatible") pathname = pathname.replace(/\/chat\/completions$/i, "");
+  if (provider === "anthropic") pathname = pathname.replace(/\/v1(?:\/messages)?$/i, "");
+  if (provider === "gemini") pathname = pathname.replace(/\/v1beta(?:\/models\/[^/]+(?::streamGenerateContent)?)?$/i, "");
+  pathname = pathname.replace(/\/+$/, "");
+  return `${provider}:${url.origin}${pathname}`;
+}
+
+export function defaultEnvVarForDestination(provider: ProviderKind, baseUrl: string): string | null {
+  const destination = canonicalCredentialDestination(provider, baseUrl);
+  if (!destination) return null;
+  return PROVIDER_PRESETS.find(
+    (preset) => preset.apiKeyEnvVar && canonicalCredentialDestination(preset.provider, preset.baseUrl) === destination,
+  )?.apiKeyEnvVar ?? null;
+}
+
+export function isEnvVarApprovedForDestination(input: {
+  provider: ProviderKind;
+  baseUrl: string;
+  apiKeyEnvVar: string;
+  approvedDestination: string;
+}): boolean {
+  const destination = canonicalCredentialDestination(input.provider, input.baseUrl);
+  const envVar = input.apiKeyEnvVar.trim();
+  if (!destination || !envVar || input.provider === "google-free") return false;
+  const approvedDestination = input.approvedDestination.trim();
+  return approvedDestination
+    ? approvedDestination === destination
+    : defaultEnvVarForDestination(input.provider, input.baseUrl) === envVar;
+}
+
 export function defaultBaseUrlForProvider(provider: ProviderKind): string {
   switch (provider) {
     case "openai-compatible":
@@ -193,6 +241,7 @@ export const translationSettingsSchema = z.object({
   baseUrl: z.string().trim().max(512).default("https://api.openai.com/v1"),
   model: z.string().trim().max(256).default("gpt-4.1-mini"),
   apiKeyEnvVar: z.string().trim().max(128).default("OPENAI_API_KEY"),
+  apiKeyEnvVarDestination: z.string().trim().max(512).default(""),
   customPrompt: z.string().max(2000).default(""),
   timeoutMs: z.number().int().min(3000).max(120000).default(30000),
   maxConcurrency: z.number().int().min(1).max(8).default(3),
