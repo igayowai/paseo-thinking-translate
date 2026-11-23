@@ -133,7 +133,7 @@ export function EmbeddedThinkingBody({
           alignItems: "center",
           justifyContent: "space-between",
           gap: layout.compact ? 6 : 8,
-          paddingHorizontal: 10,
+          paddingHorizontal: 7,
           paddingVertical: 4,
           backgroundColor: theme.colors.surface1,
           borderBottomWidth: 1,
@@ -212,7 +212,8 @@ export function EmbeddedThinkingBody({
           alignItems: "center",
           justifyContent: "center",
           gap: 4,
-          paddingHorizontal: 4,
+          paddingLeft: 4,
+          paddingRight: 0,
           paddingVertical: 2,
         },
         ghostButtonText: {
@@ -236,7 +237,7 @@ export function EmbeddedThinkingBody({
           color: theme.colors.foregroundMuted,
           fontSize: 11,
           fontWeight: "500",
-          paddingHorizontal: 10,
+          paddingHorizontal: 7,
           paddingTop: 6,
         },
         bilingualOriginal: {
@@ -244,7 +245,7 @@ export function EmbeddedThinkingBody({
           opacity: 0.72,
         },
         errorWrap: {
-          paddingHorizontal: 10,
+          paddingHorizontal: 7,
           paddingTop: 8,
         },
         errorBanner: {
