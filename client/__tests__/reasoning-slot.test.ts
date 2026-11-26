@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { DEFAULT_TRANSLATION_SETTINGS } from "../../shared/settings.ts";
+import {
+  createContributionSyncController,
+  type DynamicContributionSettings,
+} from "../contribution-sync.ts";
 import {
   getReasoningBodySlotRegistry,
   REASONING_BODY_SLOT_SYMBOL,
   type ReasoningBodySlotProvider,
 } from "../reasoning-slot.ts";
+import {
+  getSettingsStoreSnapshot,
+  subscribeSettingsStore,
+  syncSettingsSnapshot,
+} from "../settings-store.ts";
 
 const DummyComponent = () => null;
 
@@ -179,5 +189,358 @@ describe("client/reasoning-slot.ts cross-plugin slot registry", () => {
       "host:none",
       "host:paseo-thinking-translate",
     ]);
+  });
+});
+
+describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
+  beforeEach(() => {
+    clearGlobalRegistry();
+  });
+
+  afterEach(() => {
+    clearGlobalRegistry();
+  });
+
+  it("toggles enabled true -> false -> true repeatedly with real slotRegistry without stack overflow", () => {
+    const slotRegistry = getReasoningBodySlotRegistry();
+    let settings: DynamicContributionSettings = {
+      enabled: true,
+      respectVividFold: true,
+      showComposerToggle: true,
+    };
+
+    let providerRegisterCount = 0;
+    let providerCleanupCount = 0;
+    let transformerActive = false;
+    let transformerRegisterCount = 0;
+    let transformerCleanupCount = 0;
+    let composerActive = false;
+    let nudgeCount = 0;
+
+    const controller = createContributionSyncController({
+      getValues: () => settings,
+      slotRegistry,
+      registerSlotProvider: () => {
+        providerRegisterCount += 1;
+        const remove = slotRegistry.registerProvider({
+          id: "paseo-thinking-translate",
+          priority: 10,
+          Component: DummyComponent,
+        });
+        return () => {
+          providerCleanupCount += 1;
+          remove();
+        };
+      },
+      registerTransformer: () => {
+        transformerRegisterCount += 1;
+        transformerActive = true;
+        return () => {
+          transformerCleanupCount += 1;
+          transformerActive = false;
+        };
+      },
+      registerComposerItem: () => {
+        composerActive = true;
+        return () => {
+          composerActive = false;
+        };
+      },
+      nudge: () => {
+        nudgeCount += 1;
+      },
+    });
+
+    // Initial startup with enabled: true (slotRegistry is already subscribed)
+    controller.sync();
+    assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
+    assert.equal(providerRegisterCount, 1);
+    assert.equal(providerCleanupCount, 0);
+    assert.equal(transformerActive, true);
+    assert.equal(transformerRegisterCount, 1);
+    assert.equal(composerActive, true);
+
+    // Toggle off -> on -> off -> on -> off -> on (reproduces the original reentrant crash chain)
+    for (let cycle = 1; cycle <= 3; cycle += 1) {
+      settings = { ...settings, enabled: false };
+      controller.sync();
+      assert.equal(slotRegistry.getActiveProvider(), null);
+      assert.equal(providerRegisterCount, cycle);
+      assert.equal(providerCleanupCount, cycle);
+      assert.equal(transformerActive, false);
+      assert.equal(transformerCleanupCount, cycle);
+      assert.equal(composerActive, true);
+
+      settings = { ...settings, enabled: true };
+      controller.sync();
+      assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
+      assert.equal(providerRegisterCount, cycle + 1);
+      assert.equal(providerCleanupCount, cycle);
+      assert.equal(transformerActive, true);
+      assert.equal(transformerRegisterCount, cycle + 1);
+      assert.equal(composerActive, true);
+    }
+
+    // Dispose cleans up all registrations and unsubscribes
+    controller.dispose();
+    assert.equal(slotRegistry.getActiveProvider(), null);
+    assert.equal(providerCleanupCount, 4);
+    assert.equal(transformerActive, false);
+    assert.equal(transformerCleanupCount, 4);
+    assert.equal(composerActive, false);
+    assert.equal(nudgeCount, 0);
+
+    // Subsequent sync or host transitions after dispose are no-ops
+    const releaseHost = slotRegistry.registerHost("vivid-activity");
+    controller.sync();
+    releaseHost();
+    assert.equal(providerRegisterCount, 4);
+    assert.equal(transformerRegisterCount, 4);
+  });
+
+  it("converges transformer and slot mutual exclusion when host registers/unregisters synchronously during notification", () => {
+    const slotRegistry = getReasoningBodySlotRegistry();
+    let settings: DynamicContributionSettings = {
+      enabled: false,
+      respectVividFold: true,
+      showComposerToggle: true,
+    };
+
+    let transformerActive = false;
+    let transformerRegisterCount = 0;
+    const injectedHost: { release: (() => void) | null } = { release: null };
+    let injectedHostOnProviderNotify = false;
+
+    const controller = createContributionSyncController({
+      getValues: () => settings,
+      slotRegistry,
+      registerSlotProvider: () =>
+        slotRegistry.registerProvider({
+          id: "paseo-thinking-translate",
+          priority: 10,
+          Component: DummyComponent,
+        }),
+      registerTransformer: () => {
+        transformerRegisterCount += 1;
+        transformerActive = true;
+        return () => {
+          transformerActive = false;
+        };
+      },
+      registerComposerItem: () => () => {},
+      nudge: () => {},
+    });
+
+    // External listener that synchronously registers a host during our provider's notify()
+    const unsubscribeExternal = slotRegistry.subscribe(() => {
+      if (
+        !injectedHostOnProviderNotify &&
+        slotRegistry.getActiveProvider()?.id === "paseo-thinking-translate" &&
+        !slotRegistry.hasActiveHost()
+      ) {
+        injectedHostOnProviderNotify = true;
+        injectedHost.release = slotRegistry.registerHost("vivid-activity");
+      }
+    });
+
+    controller.sync();
+    assert.equal(slotRegistry.getActiveProvider(), null);
+    assert.equal(transformerActive, false);
+
+    // Turning enabled on triggers registerProvider -> notify -> external listener calls registerHost -> reentrant notify!
+    settings = { ...settings, enabled: true };
+    controller.sync();
+
+    assert.equal(injectedHostOnProviderNotify, true);
+    assert.equal(slotRegistry.hasActiveHost(), true);
+    assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
+    assert.equal(transformerActive, false);
+    assert.equal(transformerRegisterCount, 0);
+
+    // Host unregisters -> standalone transformer takes over while provider remains registered
+    assert.ok(injectedHost.release);
+    injectedHost.release();
+    injectedHost.release = null;
+    assert.equal(slotRegistry.hasActiveHost(), false);
+    assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
+    assert.equal(transformerActive, true);
+    assert.equal(transformerRegisterCount, 1);
+
+    // Host re-registers -> standalone transformer yields immediately
+    const releaseHostAgain = slotRegistry.registerHost("vivid-activity");
+    assert.equal(slotRegistry.hasActiveHost(), true);
+    assert.equal(transformerActive, false);
+
+    // Simulate synchronous host registration while registerTransformer is mid-flight
+    releaseHostAgain();
+    assert.equal(transformerActive, true);
+    controller.dispose();
+    unsubscribeExternal();
+  });
+
+  it("converges via dirty-flag resync loop when host registers mid-flight inside registerTransformer", () => {
+    const slotRegistry = getReasoningBodySlotRegistry();
+    const settings: DynamicContributionSettings = {
+      enabled: true,
+      respectVividFold: true,
+      showComposerToggle: false,
+    };
+
+    let transformerActive = false;
+    const hostHandle: { release: (() => void) | null } = { release: null };
+
+    const controller = createContributionSyncController({
+      getValues: () => settings,
+      slotRegistry,
+      registerSlotProvider: () =>
+        slotRegistry.registerProvider({
+          id: "paseo-thinking-translate",
+          priority: 10,
+          Component: DummyComponent,
+        }),
+      registerTransformer: () => {
+        transformerActive = true;
+        // Host appears synchronously before registerTransformer returns its cleanup handle
+        if (!hostHandle.release) {
+          hostHandle.release = slotRegistry.registerHost("vivid-activity");
+        }
+        return () => {
+          transformerActive = false;
+        };
+      },
+      registerComposerItem: () => () => {},
+      nudge: () => {},
+    });
+
+    controller.sync();
+    // Resync loop must immediately tear down the just-registered transformer so slot & transformer stay mutually exclusive
+    assert.equal(slotRegistry.hasActiveHost(), true);
+    assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
+    assert.equal(transformerActive, false);
+
+    // Unregistering host restores standalone transformer cleanly
+    assert.ok(hostHandle.release);
+    hostHandle.release();
+    assert.equal(slotRegistry.hasActiveHost(), false);
+    assert.equal(transformerActive, true);
+
+    controller.dispose();
+  });
+
+  it("releases syncing lock in finally if a registration throws so subsequent syncs recover", () => {
+    const slotRegistry = getReasoningBodySlotRegistry();
+    const settings: DynamicContributionSettings = {
+      enabled: true,
+      respectVividFold: true,
+      showComposerToggle: false,
+    };
+
+    let shouldThrow = true;
+    let transformerActive = false;
+
+    const controller = createContributionSyncController({
+      getValues: () => settings,
+      slotRegistry,
+      registerSlotProvider: () => {
+        if (shouldThrow) {
+          shouldThrow = false;
+          throw new Error("boom");
+        }
+        return slotRegistry.registerProvider({
+          id: "paseo-thinking-translate",
+          priority: 10,
+          Component: DummyComponent,
+        });
+      },
+      registerTransformer: () => {
+        transformerActive = true;
+        return () => {
+          transformerActive = false;
+        };
+      },
+      registerComposerItem: () => () => {},
+      nudge: () => {},
+    });
+
+    assert.throws(() => controller.sync(), /boom/);
+    assert.equal(slotRegistry.getActiveProvider(), null);
+    assert.equal(transformerActive, false);
+
+    // Next sync must succeed rather than deadlocking on syncing = true
+    controller.sync();
+    assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
+    assert.equal(transformerActive, true);
+
+    controller.dispose();
+  });
+});
+
+describe("client/settings-store.ts syncSettingsSnapshot idempotency", () => {
+  it("skips emitting when revision and normalized values are unchanged, and emits on revision or field changes", () => {
+    let notifications = 0;
+    const unsubscribe = subscribeSettingsStore(() => {
+      notifications += 1;
+    });
+
+    try {
+      const initialRev = `rev-idempotency-${Date.now()}`;
+      syncSettingsSnapshot({ ...DEFAULT_TRANSLATION_SETTINGS }, initialRev);
+      const firstSnapshot = getSettingsStoreSnapshot();
+      assert.equal(notifications, 1);
+      assert.equal(firstSnapshot.loaded, true);
+      assert.equal(firstSnapshot.saving, false);
+      assert.equal(firstSnapshot.revision, initialRev);
+
+      // Same revision + fresh object clone with identical normalized values -> must NOT emit or replace snapshot
+      syncSettingsSnapshot(
+        {
+          ...DEFAULT_TRANSLATION_SETTINGS,
+          baseUrl: `  ${DEFAULT_TRANSLATION_SETTINGS.baseUrl}  `,
+        },
+        initialRev,
+      );
+      assert.equal(notifications, 1);
+      assert.equal(getSettingsStoreSnapshot(), firstSnapshot);
+
+      // Different revision with same values -> must emit
+      const secondRev = `${initialRev}-next`;
+      syncSettingsSnapshot({ ...DEFAULT_TRANSLATION_SETTINGS }, secondRev);
+      assert.equal(notifications, 2);
+      assert.equal(getSettingsStoreSnapshot().revision, secondRev);
+
+      // Same revision with any changed field -> must emit
+      syncSettingsSnapshot(
+        { ...DEFAULT_TRANSLATION_SETTINGS, enabled: !DEFAULT_TRANSLATION_SETTINGS.enabled },
+        secondRev,
+      );
+      assert.equal(notifications, 3);
+      assert.equal(
+        getSettingsStoreSnapshot().values.enabled,
+        !DEFAULT_TRANSLATION_SETTINGS.enabled,
+      );
+
+      // Same revision + same changed values again -> must NOT emit
+      const thirdSnapshot = getSettingsStoreSnapshot();
+      syncSettingsSnapshot(
+        { ...DEFAULT_TRANSLATION_SETTINGS, enabled: !DEFAULT_TRANSLATION_SETTINGS.enabled },
+        secondRev,
+      );
+      assert.equal(notifications, 3);
+      assert.equal(getSettingsStoreSnapshot(), thirdSnapshot);
+
+      // Different numeric field on same revision -> must emit
+      syncSettingsSnapshot(
+        {
+          ...DEFAULT_TRANSLATION_SETTINGS,
+          enabled: !DEFAULT_TRANSLATION_SETTINGS.enabled,
+          streamDebounceMs: 1500,
+        },
+        secondRev,
+      );
+      assert.equal(notifications, 4);
+      assert.equal(getSettingsStoreSnapshot().values.streamDebounceMs, 1500);
+    } finally {
+      unsubscribe();
+    }
   });
 });

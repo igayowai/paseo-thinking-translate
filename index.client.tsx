@@ -2,6 +2,7 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import { ComposerTranslationToggle } from "./client/composer-toggle.tsx";
+import { createContributionSyncController } from "./client/contribution-sync.ts";
 import { EmbeddedThinkingBody } from "./client/embedded-thinking-body.tsx";
 import { messages } from "./client/messages.ts";
 import { getReasoningBodySlotRegistry } from "./client/reasoning-slot.ts";
@@ -68,31 +69,17 @@ export default function contribute(client: PluginClientContext) {
   //   Vivid keeps 100% ownership of headers, timers, step counts, and turn folding.
   // - When Vivid slot is unavailable or respectVividFold is off, we register our standalone
   //   transformer and render ThinkingCard (still yielding legacy folded turns when applicable).
-  let removeSlotProvider: PluginCleanup | null = null;
-  let removeTransformer: PluginCleanup | null = null;
-  let removeComposerItem: PluginCleanup | null = null;
-  let prevRespectVividFold = getSettingsStoreSnapshot().values.respectVividFold;
-
-  const syncDynamicContributions = () => {
-    const { values } = getSettingsStoreSnapshot();
-
-    if (values.enabled && !removeSlotProvider) {
-      removeSlotProvider = slotRegistry.registerProvider({
+  const contributionSync = createContributionSyncController({
+    getValues: () => getSettingsStoreSnapshot().values,
+    slotRegistry,
+    registerSlotProvider: () =>
+      slotRegistry.registerProvider({
         id: "paseo-thinking-translate",
         priority: 10,
         Component: EmbeddedThinkingBody,
-      });
-    } else if (!values.enabled && removeSlotProvider) {
-      const remover = removeSlotProvider;
-      removeSlotProvider = null;
-      void remover();
-    }
-
-    const vividSlotActive = values.respectVividFold && slotRegistry.hasActiveHost();
-    const shouldRegisterTransformer = values.enabled && !vividSlotActive;
-
-    if (shouldRegisterTransformer && !removeTransformer) {
-      removeTransformer = client.addTimelineTransformer({
+      }),
+    registerTransformer: () =>
+      client.addTimelineTransformer({
         id: "thinking-translate",
         query: { itemType: "reasoning" },
         transform: ({ item, phase }) => {
@@ -118,32 +105,17 @@ export default function contribute(client: PluginClientContext) {
             ],
           };
         },
-      });
-    } else if (!shouldRegisterTransformer && removeTransformer) {
-      const remover = removeTransformer;
-      removeTransformer = null;
-      void remover();
-    } else if (shouldRegisterTransformer && values.respectVividFold !== prevRespectVividFold) {
-      nudge();
-    }
-
-    prevRespectVividFold = values.respectVividFold;
-
-    if (values.showComposerToggle && !removeComposerItem) {
-      removeComposerItem = client.addComposerItem({
+      }),
+    registerComposerItem: () =>
+      client.addComposerItem({
         id: "thinking-translate-toggle",
         Component: ComposerTranslationToggle,
-      });
-    } else if (!values.showComposerToggle && removeComposerItem) {
-      const remover = removeComposerItem;
-      removeComposerItem = null;
-      void remover();
-    }
-  };
+      }),
+    nudge,
+  });
 
-  syncDynamicContributions();
-  const unsubscribeStore = subscribeSettingsStore(syncDynamicContributions);
-  const unsubscribeSlot = slotRegistry.subscribe(syncDynamicContributions);
+  contributionSync.sync();
+  const unsubscribeStore = subscribeSettingsStore(contributionSync.sync);
 
   const removeSettingsScreen = client.addSettingsScreen({
     id: "translation",
@@ -229,27 +201,12 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     disposed = true;
-    unsubscribeSlot();
     unsubscribeStore();
-    if (removeSlotProvider) {
-      const remover = removeSlotProvider;
-      removeSlotProvider = null;
-      void remover();
-    }
+    contributionSync.dispose();
     if (nudgeRegistration) {
       const remove = nudgeRegistration;
       nudgeRegistration = null;
       void remove();
-    }
-    if (removeTransformer) {
-      const remover = removeTransformer;
-      removeTransformer = null;
-      void remover();
-    }
-    if (removeComposerItem) {
-      const remover = removeComposerItem;
-      removeComposerItem = null;
-      void remover();
     }
     void removeSlashCommand();
     void removeOpenSettingsCommand();

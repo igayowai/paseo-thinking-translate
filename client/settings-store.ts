@@ -66,12 +66,37 @@ export function openPluginSettings(screenId = "translation"): void {
   boundClient?.openSettings(screenId);
 }
 
+function areTranslationSettingsEqual(
+  left: TranslationSettingsValues,
+  right: TranslationSettingsValues,
+): boolean {
+  if (left === right) return true;
+  const leftKeys = Object.keys(left) as (keyof TranslationSettingsValues)[];
+  const rightKeys = Object.keys(right) as (keyof TranslationSettingsValues)[];
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.is(left[key], right[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function syncSettingsSnapshot(
   values: TranslationSettingsValues,
   revision: string,
 ): void {
+  const normalized = parseTranslationSettings(values);
+  if (
+    snapshot.loaded &&
+    !snapshot.saving &&
+    snapshot.revision === revision &&
+    areTranslationSettingsEqual(snapshot.values, normalized)
+  ) {
+    return;
+  }
   setSnapshot({
-    values: parseTranslationSettings(values),
+    values: normalized,
     revision,
     loaded: true,
     saving: false,
