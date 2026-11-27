@@ -118,6 +118,7 @@ export const translationLookupCacheRpc = defineRpc({
   input: z.object({
     texts: z.array(z.string().min(1).max(100_000)).max(64),
     targetLanguage: TargetLanguageSchema.optional(),
+    contextHints: z.array(z.string().max(1000).nullable()).max(64).optional(),
   }),
   output: z.object({
     results: z.array(cacheLookupItemSchema),

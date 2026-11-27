@@ -14,12 +14,15 @@ import {
   buildContextHint,
   buildParagraphCacheKey,
   buildSegmentKey,
+  chunkCacheLookupItems,
   ClientTranslationCache,
   computeProfileFingerprint,
   extractCacheProfile,
   planIncrementalTranslation,
   resolveEffectiveStreamStyle,
+  selectParagraphsToDispatch,
   shouldAllowUpstreamTranslation,
+  shouldUseWholeTextPath,
 } from "./translation-plan.ts";
 
 export type ThinkingTranslationStatus =
@@ -52,6 +55,7 @@ export interface UseThinkingTranslationResult {
   readonly skipped: boolean;
   readonly fromCache: boolean;
   readonly error: ThinkingTranslationError | null;
+  readonly progress?: { readonly completed: number; readonly total: number } | null;
   readonly translateNow: () => void;
   readonly retry: () => void;
 }
@@ -73,7 +77,7 @@ const DELTA_FLUSH_INTERVAL_MS = 380;
 const SENTENCE_BOUNDARY_MIN_INTERVAL_MS = 180;
 const SENTENCE_BOUNDARY_RE = /[。！？.!?\n]$/;
 
-const clientSegmentCache = new ClientTranslationCache(500);
+const clientSegmentCache = new ClientTranslationCache(1000);
 
 export function clearClientTranslationCache(): void {
   clientSegmentCache.clear();
@@ -105,6 +109,7 @@ export function useThinkingTranslation({
 
   const trimmedText = text.trim();
   const [renderTick, setRenderTick] = useState(0);
+  const [queueTick, setQueueTick] = useState(0);
   const [manualRequested, setManualRequested] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const [checkingCache, setCheckingCache] = useState(false);
@@ -152,10 +157,6 @@ export function useThinkingTranslation({
 
   // Track lifecycle across renders without stale closures
   const mountedRef = useRef(true);
-  const everStreamedRef = useRef(phase === "streaming");
-  if (phase === "streaming") {
-    everStreamedRef.current = true;
-  }
 
   const completedInFlightRef = useRef(new Map<KeyString, ActiveSubscriptionEntry>());
   const liveCompletedRef = useRef(new Map<KeyString, KeyString>());
@@ -172,8 +173,8 @@ export function useThinkingTranslation({
 
   const wholeSubRef = useRef<NullableSub>(null);
   const liveWholeTextRef = useRef("");
-  const wholeLookupDoneKeyRef = useRef<NullableKey>(null);
-  const forceRefreshPendingRef = useRef(false);
+  const batchLookupDoneKeyRef = useRef<NullableKey>(null);
+  const forceRefreshKeysRef = useRef(new Set<KeyString>());
   const prevPhaseRef = useRef(phase);
 
   const clearActiveTailState = useCallback(() => {
@@ -211,8 +212,9 @@ export function useThinkingTranslation({
     cleanupAllWork();
     liveCompletedRef.current.clear();
     failedKeysRef.current.clear();
+    forceRefreshKeysRef.current.clear();
     liveWholeTextRef.current = "";
-    wholeLookupDoneKeyRef.current = null;
+    batchLookupDoneKeyRef.current = null;
     setError(null);
     setCheckingCache(false);
     bumpNow();
@@ -389,10 +391,15 @@ export function useThinkingTranslation({
     return false;
   }, [completedKeys, renderTick]);
 
-  const useWholeTextPath =
-    phase === "complete" &&
-    trimmedText.length > 0 &&
-    (!everStreamedRef.current || !hasIncrementalHistory);
+  const hasWholeCacheHit = wholeKey.length > 0 && clientSegmentCache.has(wholeKey);
+
+  const useWholeTextPath = shouldUseWholeTextPath({
+    phase,
+    trimmedText,
+    paragraphCount: partitions.completed.length,
+    hasWholeCacheHit,
+    hasIncrementalHistory,
+  });
 
   const effectiveStreamStyle = resolveEffectiveStreamStyle(settings);
   const allowLiveDeltas = effectiveStreamStyle === "live";
@@ -414,11 +421,181 @@ export function useThinkingTranslation({
     translateCollapsed: settings.translateCollapsed,
   });
 
+  // Zero-cost batch disk cache prewarm on complete phase (runs even while collapsed; never during streaming).
+  // Always routes via getBoundClient() so cross-plugin slot mounts hit this plugin's daemon subprocess.
+  useEffect(() => {
+    if (phase !== "complete" || !trimmedText) return;
+
+    const lookupToken = `${wholeKey}::${retryNonce}`;
+    const isForceRefresh =
+      forceRefreshKeysRef.current.has(wholeKey) ||
+      completedKeys.some((key) => forceRefreshKeysRef.current.has(key));
+    if (isForceRefresh) {
+      batchLookupDoneKeyRef.current = lookupToken;
+      setCheckingCache(false);
+      return;
+    }
+
+    if (batchLookupDoneKeyRef.current === lookupToken) return;
+
+    const allCompletedCached =
+      completedKeys.length > 0 && completedKeys.every((key) => clientSegmentCache.has(key));
+    if (clientSegmentCache.has(wholeKey) || (completedKeys.length > 1 && allCompletedCached)) {
+      batchLookupDoneKeyRef.current = lookupToken;
+      setCheckingCache(false);
+      return;
+    }
+
+    const client = getBoundClient();
+    if (!client) return;
+
+    type BatchLookupItem =
+      | {
+          readonly kind: "whole";
+          readonly key: KeyString;
+          readonly text: KeyString;
+          readonly contextHint: null;
+        }
+      | {
+          readonly kind: "paragraph";
+          readonly index: number;
+          readonly key: KeyString;
+          readonly text: KeyString;
+          readonly contextHint: KeyString | null;
+        };
+
+    const items: BatchLookupItem[] = [];
+    if (trimmedText.length <= 100_000) {
+      items.push({
+        kind: "whole",
+        key: wholeKey,
+        text: trimmedText,
+        contextHint: null,
+      });
+    }
+
+    if (partitions.completed.length > 1) {
+      for (let index = 0; index < partitions.completed.length; index += 1) {
+        const key = completedKeys[index];
+        const paragraphText = partitions.completed[index];
+        if (!key || !paragraphText || paragraphText.length > 100_000) continue;
+        if (clientSegmentCache.has(key)) continue;
+        items.push({
+          kind: "paragraph",
+          index,
+          key,
+          text: paragraphText,
+          contextHint: buildContextHint(partitions.completed, index) ?? null,
+        });
+      }
+    }
+
+    if (items.length === 0) {
+      batchLookupDoneKeyRef.current = lookupToken;
+      setCheckingCache(false);
+      return;
+    }
+
+    const chunks = chunkCacheLookupItems(items, 64);
+    let cancelled = false;
+    setCheckingCache(true);
+
+    void (async () => {
+      try {
+        let wholeHit = false;
+        for (const chunk of chunks) {
+          if (cancelled || !mountedRef.current) return;
+          const response = await client.rpc(translationLookupCacheRpc, {
+            texts: chunk.map((item) => item.text),
+            targetLanguage: settings.targetLanguage,
+            contextHints: chunk.map((item) => item.contextHint),
+          });
+          if (cancelled || !mountedRef.current) return;
+
+          for (let i = 0; i < chunk.length; i += 1) {
+            const item = chunk[i];
+            const result = response.results[i];
+            if (!item || !result?.hit) continue;
+
+            if (item.kind === "whole") {
+              wholeHit = true;
+              clientSegmentCache.set(item.key, {
+                translatedText: result.translatedText,
+                skipped: result.skipped,
+                skipReason: result.skipped ? "same_language" : undefined,
+                fromCache: true,
+                detectedLanguage: result.detectedLanguage,
+              });
+              break;
+            }
+
+            clientSegmentCache.set(item.key, {
+              translatedText: result.translatedText,
+              skipped: result.skipped,
+              skipReason: result.skipped ? "same_language" : undefined,
+              fromCache: true,
+              detectedLanguage: result.detectedLanguage,
+            });
+          }
+
+          if (wholeHit) break;
+        }
+
+        if (cancelled || !mountedRef.current) return;
+        batchLookupDoneKeyRef.current = lookupToken;
+        setCheckingCache(false);
+        if (wholeHit) {
+          setError(null);
+        }
+        bumpNow();
+        setQueueTick((value) => value + 1);
+      } catch {
+        if (cancelled || !mountedRef.current) return;
+        batchLookupDoneKeyRef.current = lookupToken;
+        setCheckingCache(false);
+        bumpNow();
+        setQueueTick((value) => value + 1);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    phase,
+    trimmedText,
+    wholeKey,
+    completedKeys,
+    partitions.completed,
+    retryNonce,
+    settings.targetLanguage,
+    bumpNow,
+  ]);
+
   // Main orchestration effect
   useEffect(() => {
     if (!trimmedText) return;
 
-    // Path A: Whole-text cache lookup + single stream for completed history or non-streamed reasoning
+    const lookupToken = `${wholeKey}::${retryNonce}`;
+    const isForceRefresh =
+      forceRefreshKeysRef.current.has(wholeKey) ||
+      completedKeys.some((key) => forceRefreshKeysRef.current.has(key));
+    const allCompletedCached =
+      completedKeys.length > 0 && completedKeys.every((key) => clientSegmentCache.has(key));
+
+    // Wait for the ~1-2ms local disk cache lookup before dispatching upstream requests on complete phase
+    if (
+      phase === "complete" &&
+      !isForceRefresh &&
+      batchLookupDoneKeyRef.current !== lookupToken &&
+      !clientSegmentCache.has(wholeKey) &&
+      (completedKeys.length <= 1 || !allCompletedCached) &&
+      getBoundClient() !== null
+    ) {
+      return;
+    }
+
+    // Path A: Single-paragraph completed reasoning or legacy whole-text cache hit
     if (useWholeTextPath) {
       if (clientSegmentCache.has(wholeKey)) {
         setCheckingCache(false);
@@ -426,109 +603,52 @@ export function useThinkingTranslation({
       }
       if (wholeSubRef.current) return;
       if (failedKeysRef.current.has(wholeKey)) return;
+      if (!allowUpstream) return;
 
-      const lookupToken = `${wholeKey}::${retryNonce}`;
-      const shouldForce = forceRefreshPendingRef.current;
+      const forceRefresh = forceRefreshKeysRef.current.delete(wholeKey);
+      setError(null);
+      liveWholeTextRef.current = "";
 
-      const launchWholeStream = () => {
-        if (!allowUpstream) return;
-        if (!mountedRef.current || wholeSubRef.current || clientSegmentCache.has(wholeKey)) return;
-        const forceRefresh = forceRefreshPendingRef.current;
-        forceRefreshPendingRef.current = false;
-        setError(null);
-        liveWholeTextRef.current = "";
-
-        const sub = startStream(
-          {
-            text: trimmedText,
-            segmentKey: buildSegmentKey(profileFingerprint, 0, trimmedText),
-            forceRefresh: forceRefresh || undefined,
+      const sub = startStream(
+        {
+          text: trimmedText,
+          segmentKey: buildSegmentKey(profileFingerprint, 0, trimmedText),
+          forceRefresh: forceRefresh || undefined,
+        },
+        {
+          onDelta: (fullText) => {
+            if (!allowLiveDeltas) return;
+            liveWholeTextRef.current = fullText;
+            scheduleThrottledBump(fullText);
           },
-          {
-            onDelta: (fullText) => {
-              if (!allowLiveDeltas) return;
-              liveWholeTextRef.current = fullText;
-              scheduleThrottledBump(fullText);
-            },
-            onDone: (event) => {
-              wholeSubRef.current = null;
-              liveWholeTextRef.current = "";
-              clientSegmentCache.set(wholeKey, {
-                translatedText: event.translatedText,
-                skipped: event.skipped,
-                skipReason: event.skipReason,
-                fromCache: event.fromCache,
-                detectedLanguage: event.detectedLanguage,
-              });
-              setError(null);
-              bumpNow();
-            },
-            onError: (err) => {
-              wholeSubRef.current = null;
-              failedKeysRef.current.add(wholeKey);
-              setError(err);
-              bumpNow();
-            },
-          },
-        );
-        wholeSubRef.current = sub;
-        bumpNow();
-      };
-
-      // Silent zero-cost cache lookup runs even when collapsed so cached previews appear immediately.
-      // Always route via getBoundClient() so cross-plugin slot mounts (e.g. inside vivid-activity)
-      // send RPCs to this plugin's daemon subprocess rather than the host plugin's React RPC context.
-      if (!shouldForce && wholeLookupDoneKeyRef.current !== lookupToken) {
-        const client = getBoundClient();
-        if (client) {
-          wholeLookupDoneKeyRef.current = lookupToken;
-          let cancelled = false;
-          setCheckingCache(true);
-          void client
-            .rpc(translationLookupCacheRpc, {
-              texts: [trimmedText],
-              targetLanguage: settings.targetLanguage,
-            })
-            .then((response) => {
-              if (cancelled || !mountedRef.current) return;
-              setCheckingCache(false);
-              const first = response.results[0];
-              if (first?.hit) {
-                clientSegmentCache.set(wholeKey, {
-                  translatedText: first.translatedText,
-                  skipped: first.skipped,
-                  skipReason: first.skipped ? "same_language" : undefined,
-                  fromCache: true,
-                  detectedLanguage: first.detectedLanguage,
-                });
-                setError(null);
-                bumpNow();
-                return;
-              }
-              if (allowUpstream) {
-                launchWholeStream();
-              }
-            })
-            .catch(() => {
-              if (cancelled || !mountedRef.current) return;
-              setCheckingCache(false);
-              if (allowUpstream) {
-                launchWholeStream();
-              }
+          onDone: (event) => {
+            wholeSubRef.current = null;
+            liveWholeTextRef.current = "";
+            failedKeysRef.current.delete(wholeKey);
+            clientSegmentCache.set(wholeKey, {
+              translatedText: event.translatedText,
+              skipped: event.skipped,
+              skipReason: event.skipReason,
+              fromCache: event.fromCache,
+              detectedLanguage: event.detectedLanguage,
             });
-          return () => {
-            cancelled = true;
-          };
-        }
-      }
-
-      if (allowUpstream) {
-        launchWholeStream();
-      }
+            setError(null);
+            bumpNow();
+          },
+          onError: (err) => {
+            wholeSubRef.current = null;
+            failedKeysRef.current.add(wholeKey);
+            setError(err);
+            bumpNow();
+          },
+        },
+      );
+      wholeSubRef.current = sub;
+      bumpNow();
       return;
     }
 
-    // Strict collapsed guard for streaming / incremental path:
+    // Strict collapsed guard for streaming / progressive paragraph path:
     // Never fire upstream requests while collapsed unless translateCollapsed is enabled.
     if (!allowUpstream) {
       if (activeTimerRef.current !== null) {
@@ -538,7 +658,9 @@ export function useThinkingTranslation({
       return;
     }
 
-    // Path B: Incremental paragraph streaming (and finishing remaining tail on complete)
+    forceRefreshKeysRef.current.delete(wholeKey);
+
+    // Path B: Progressive paragraph translation (streaming + multi-paragraph completed)
     const plan = planIncrementalTranslation({
       rawText: trimmedText,
       phase,
@@ -553,17 +675,21 @@ export function useThinkingTranslation({
       translateCollapsed: settings.translateCollapsed,
     });
 
-    // 1. Translate every newly completed paragraph once and lock into cache
-    for (const index of plan.missingCompletedIndices) {
+    // 1. Dispatch missing completed paragraphs with bounded sliding concurrency
+    const dispatchIndices = selectParagraphsToDispatch({
+      missingIndices: plan.missingCompletedIndices,
+      completedKeys: plan.completedKeys,
+      inFlightKeys: completedInFlightRef.current,
+      failedKeys: failedKeysRef.current,
+      maxInFlight: Math.max(1, settings.maxConcurrency),
+    });
+
+    for (const index of dispatchIndices) {
       const key = plan.completedKeys[index];
       const paragraphText = plan.completed[index];
       if (!key || !paragraphText) continue;
-      if (completedInFlightRef.current.has(key) || failedKeysRef.current.has(key)) {
-        continue;
-      }
 
-      const forceRefresh = forceRefreshPendingRef.current;
-      forceRefreshPendingRef.current = false;
+      const forceRefresh = forceRefreshKeysRef.current.delete(key);
       const contextHint = buildContextHint(plan.completed, index);
 
       const sub = startStream(
@@ -588,6 +714,7 @@ export function useThinkingTranslation({
           onDone: (event) => {
             completedInFlightRef.current.delete(key);
             liveCompletedRef.current.delete(key);
+            failedKeysRef.current.delete(key);
             if (index === plan.completed.length - 1) {
               activeFallbackRef.current = "";
               if (liveActiveParagraphIndexRef.current === index) {
@@ -601,14 +728,18 @@ export function useThinkingTranslation({
               fromCache: event.fromCache,
               detectedLanguage: event.detectedLanguage,
             });
-            setError(null);
+            if (failedKeysRef.current.size === 0) {
+              setError(null);
+            }
             bumpNow();
+            setQueueTick((value) => value + 1);
           },
           onError: (err) => {
             completedInFlightRef.current.delete(key);
             failedKeysRef.current.add(key);
             setError(err);
             bumpNow();
+            setQueueTick((value) => value + 1);
           },
         },
       );
@@ -708,6 +839,7 @@ export function useThinkingTranslation({
     settings.mode,
     settings.targetLanguage,
     settings.streamWhileThinking,
+    settings.maxConcurrency,
     effectiveStreamStyle,
     allowLiveDeltas,
     settings.streamDebounceMs,
@@ -716,8 +848,10 @@ export function useThinkingTranslation({
     allowUpstream,
     manualRequested,
     retryNonce,
+    queueTick,
     useWholeTextPath,
     wholeKey,
+    completedKeys,
     startStream,
     bumpNow,
     scheduleThrottledBump,
@@ -735,22 +869,25 @@ export function useThinkingTranslation({
     failedKeysRef.current.clear();
     liveCompletedRef.current.clear();
     liveWholeTextRef.current = "";
+    forceRefreshKeysRef.current.clear();
 
     if (wholeKey) {
       clientSegmentCache.delete(wholeKey);
+      forceRefreshKeysRef.current.add(wholeKey);
     }
     for (const key of completedKeys) {
       clientSegmentCache.delete(key);
+      forceRefreshKeysRef.current.add(key);
     }
     if (partitions.active) {
       clientSegmentCache.delete(buildParagraphCacheKey(profileFingerprint, partitions.active));
     }
 
-    forceRefreshPendingRef.current = true;
-    wholeLookupDoneKeyRef.current = null;
+    batchLookupDoneKeyRef.current = null;
     setError(null);
     setManualRequested(true);
     setRetryNonce((value) => value + 1);
+    setQueueTick((value) => value + 1);
     bumpNow();
   }, [cleanupAllWork, wholeKey, completedKeys, partitions.active, profileFingerprint, bumpNow]);
 
@@ -764,6 +901,7 @@ export function useThinkingTranslation({
         skipped: false,
         fromCache: false,
         error: null,
+        progress: null,
         translateNow,
         retry,
       };
@@ -779,6 +917,7 @@ export function useThinkingTranslation({
           skipped: cachedWhole.skipped,
           fromCache: cachedWhole.fromCache,
           error: null,
+          progress: null,
           translateNow,
           retry,
         };
@@ -794,6 +933,7 @@ export function useThinkingTranslation({
           skipped: false,
           fromCache: false,
           error,
+          progress: null,
           translateNow,
           retry,
         };
@@ -806,6 +946,7 @@ export function useThinkingTranslation({
           skipped: false,
           fromCache: false,
           error: null,
+          progress: null,
           translateNow,
           retry,
         };
@@ -817,6 +958,7 @@ export function useThinkingTranslation({
         skipped: false,
         fromCache: false,
         error: null,
+        progress: null,
         translateNow,
         retry,
       };
@@ -842,19 +984,37 @@ export function useThinkingTranslation({
       activeSubRef.current !== null ||
       activeTimerRef.current !== null;
 
+    let cachedCompletedCount = 0;
+    let hasPendingUnfailed = false;
+    for (const key of completedKeys) {
+      if (clientSegmentCache.has(key)) {
+        cachedCompletedCount += 1;
+      } else if (!failedKeysRef.current.has(key)) {
+        hasPendingUnfailed = true;
+      }
+    }
+
     const allCompletedReady =
-      completedKeys.length > 0 && completedKeys.every((key) => clientSegmentCache.has(key));
+      completedKeys.length > 0 && cachedCompletedCount === completedKeys.length;
+
+    const progress =
+      completedKeys.length > 1
+        ? { completed: cachedCompletedCount, total: completedKeys.length }
+        : null;
 
     let status: ThinkingTranslationStatus;
-    if (error && !isBusy) {
+    if (error && !isBusy && !(phase === "complete" && allowUpstream && hasPendingUnfailed)) {
       status = "error";
     } else if (phase === "complete" && allCompletedReady) {
       status = assembled.allSkipped ? "skipped" : "done";
     } else if (
       isBusy ||
-      (phase === "streaming" && allowUpstream && effectiveStreamStyle !== "complete")
+      (phase === "streaming" && allowUpstream && effectiveStreamStyle !== "complete") ||
+      (phase === "complete" && allowUpstream && !allCompletedReady && hasPendingUnfailed)
     ) {
       status = assembled.hasAnyTranslation ? "streaming" : "translating";
+    } else if (checkingCache) {
+      status = "checking_cache";
     } else {
       status = "idle";
     }
@@ -866,6 +1026,7 @@ export function useThinkingTranslation({
       skipped: assembled.allSkipped,
       fromCache: assembled.allFromCache,
       error,
+      progress,
       translateNow,
       retry,
     };

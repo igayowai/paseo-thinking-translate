@@ -178,6 +178,64 @@ export function shouldAllowUpstreamTranslation(input: {
   return input.mode === "auto" || input.manualRequested;
 }
 
+export function shouldUseWholeTextPath(input: {
+  readonly phase: "streaming" | "complete";
+  readonly trimmedText: string;
+  readonly paragraphCount: number;
+  readonly hasWholeCacheHit: boolean;
+  readonly hasIncrementalHistory: boolean;
+}): boolean {
+  if (input.phase !== "complete" || input.trimmedText.length === 0) {
+    return false;
+  }
+  if (input.hasWholeCacheHit) {
+    return true;
+  }
+  return input.paragraphCount <= 1 && !input.hasIncrementalHistory;
+}
+
+export function selectParagraphsToDispatch(input: {
+  readonly missingIndices: readonly number[];
+  readonly completedKeys: readonly string[];
+  readonly inFlightKeys: Pick<ReadonlySet<KeyString>, "has" | "size">;
+  readonly failedKeys: Pick<ReadonlySet<KeyString>, "has">;
+  readonly maxInFlight: number;
+}): number[] {
+  const budget = Math.max(0, Math.max(1, input.maxInFlight) - input.inFlightKeys.size);
+  if (budget === 0 || input.missingIndices.length === 0) {
+    return [];
+  }
+
+  const ordered = [...input.missingIndices].sort((a, b) => a - b);
+  const selected: number[] = [];
+  const selectedKeys = new Set<KeyString>();
+  for (const index of ordered) {
+    if (selected.length >= budget) break;
+    const key = input.completedKeys[index];
+    if (!key) continue;
+    if (
+      input.inFlightKeys.has(key) ||
+      input.failedKeys.has(key) ||
+      selectedKeys.has(key)
+    ) {
+      continue;
+    }
+    selectedKeys.add(key);
+    selected.push(index);
+  }
+  return selected;
+}
+
+export function chunkCacheLookupItems<T>(items: readonly T[], chunkSize = 64): T[][] {
+  if (items.length === 0) return [];
+  const size = Math.max(1, Math.floor(chunkSize));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 export function shouldTriggerActiveTailTranslation(input: {
   readonly activeText: string | null;
   readonly activeCached: boolean;

@@ -396,10 +396,20 @@ export class Translator {
     }
   }
 
-  async lookupCache(texts: readonly string[], targetLanguage = this.#settings.targetLanguage): Promise<CacheLookupResults> {
+  async lookupCache(
+    texts: readonly string[],
+    targetLanguage = this.#settings.targetLanguage,
+    contextHints?: readonly (string | null | undefined)[],
+  ): Promise<CacheLookupResults> {
     const settings = this.#settings;
-    return Promise.all(texts.map(async (text) => {
-      const entry = settings.cacheEnabled ? await this.#cache.get(makeCacheKey({ ...settings, text, targetLanguage })) : undefined;
+    if (!settings.cacheEnabled) return texts.map(() => ({ hit: false }));
+
+    return Promise.all(texts.map(async (text, index) => {
+      const contextHint = contextHints?.[index] ?? undefined;
+      let entry = await this.#cache.get(makeCacheKey({ ...settings, text, targetLanguage, contextHint }));
+      if (!entry && contextHint) {
+        entry = await this.#cache.get(makeCacheKey({ ...settings, text, targetLanguage }));
+      }
       return entry ? { hit: true, ...entry } as const : { hit: false } as const;
     }));
   }

@@ -312,7 +312,14 @@ export function EmbeddedThinkingBody({
                 <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
               </View>
               <Text style={styles.statusText} numberOfLines={1}>
-                {phase === "streaming" ? t("card.titleStreaming") : t("card.titleTranslating")}
+                {phase === "streaming"
+                  ? t("card.titleStreaming")
+                  : translation.progress && translation.progress.total > 1
+                    ? t("card.titleTranslatingProgress", {
+                        completed: translation.progress.completed,
+                        total: translation.progress.total,
+                      })
+                    : t("card.titleTranslating")}
               </Text>
             </View>
           ) : translation.skipped ? (

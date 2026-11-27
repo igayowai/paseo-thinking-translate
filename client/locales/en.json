@@ -136,6 +136,7 @@
   "card": {
     "titleStreaming": "Thinking…",
     "titleTranslating": "Translating…",
+    "titleTranslatingProgress": "Translating {{completed}}/{{total}}…",
     "titleIdle": "Thinking",
     "titleError": "Translation failed",
     "badgeSameLanguage": "Same language",

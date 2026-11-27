@@ -12,6 +12,7 @@ import {
   assembleDisplayTranslation,
   buildContextHint,
   buildParagraphCacheKey,
+  chunkCacheLookupItems,
   ClientTranslationCache,
   computeCacheHitRate,
   computeProfileFingerprint,
@@ -21,8 +22,10 @@ import {
   planIncrementalTranslation,
   resolveApiKeyEnvVarForEndpointChange,
   resolveEffectiveStreamStyle,
+  selectParagraphsToDispatch,
   shouldAllowUpstreamTranslation,
   shouldTriggerActiveTailTranslation,
+  shouldUseWholeTextPath,
   type TranslationCacheProfile,
 } from "../translation-plan.ts";
 
@@ -807,5 +810,234 @@ describe("endpoint credential isolation helpers", () => {
     assert.equal(isEndpointKeyless("openai-compatible", "https://api.openai.com/v1"), false);
     assert.equal(isEndpointKeyless("anthropic", "http://127.0.0.1:8080"), false);
     assert.equal(isEndpointKeyless("gemini", "http://localhost:8080"), false);
+  });
+});
+
+describe("progressive long-form scheduling helpers", () => {
+  it("shouldUseWholeTextPath routes multi-paragraph completed reasoning to progressive path unless legacy whole cache hits", () => {
+    // Multi-paragraph completed without whole cache hit -> progressive paragraph path (false)
+    assert.equal(
+      shouldUseWholeTextPath({
+        phase: "complete",
+        trimmedText: "Step 1\n\nStep 2\n\nStep 3",
+        paragraphCount: 3,
+        hasWholeCacheHit: false,
+        hasIncrementalHistory: false,
+      }),
+      false,
+    );
+
+    // Multi-paragraph completed WITH whole cache hit -> instant whole-text path (true)
+    assert.equal(
+      shouldUseWholeTextPath({
+        phase: "complete",
+        trimmedText: "Step 1\n\nStep 2\n\nStep 3",
+        paragraphCount: 3,
+        hasWholeCacheHit: true,
+        hasIncrementalHistory: false,
+      }),
+      true,
+    );
+
+    // Single-paragraph completed without incremental history -> whole-text path (true)
+    assert.equal(
+      shouldUseWholeTextPath({
+        phase: "complete",
+        trimmedText: "Only one paragraph.",
+        paragraphCount: 1,
+        hasWholeCacheHit: false,
+        hasIncrementalHistory: false,
+      }),
+      true,
+    );
+
+    // Single-paragraph completed with active incremental history and no whole hit -> keep incremental path (false)
+    assert.equal(
+      shouldUseWholeTextPath({
+        phase: "complete",
+        trimmedText: "Only one paragraph.",
+        paragraphCount: 1,
+        hasWholeCacheHit: false,
+        hasIncrementalHistory: true,
+      }),
+      false,
+    );
+
+    // Streaming always uses incremental path (false), even with 1 paragraph or cache hit
+    assert.equal(
+      shouldUseWholeTextPath({
+        phase: "streaming",
+        trimmedText: "Streaming paragraph",
+        paragraphCount: 1,
+        hasWholeCacheHit: true,
+        hasIncrementalHistory: false,
+      }),
+      false,
+    );
+
+    // Empty text always returns false
+    assert.equal(
+      shouldUseWholeTextPath({
+        phase: "complete",
+        trimmedText: "",
+        paragraphCount: 0,
+        hasWholeCacheHit: true,
+        hasIncrementalHistory: false,
+      }),
+      false,
+    );
+  });
+
+  it("selectParagraphsToDispatch enforces sliding concurrency window and skips failed keys on 4-paragraph reasoning", () => {
+    const keys = ["k0", "k1", "k2", "k3"];
+    const inFlight = new Set<string>();
+    const failed = new Set<string>();
+
+    // First wave dispatches [0, 1, 2] in ascending order even when input is unsorted
+    const wave1 = selectParagraphsToDispatch({
+      missingIndices: [3, 1, 0, 2],
+      completedKeys: keys,
+      inFlightKeys: inFlight,
+      failedKeys: failed,
+      maxInFlight: 3,
+    });
+    assert.deepEqual(wave1, [0, 1, 2]);
+    for (const idx of wave1) inFlight.add(keys[idx]);
+
+    // Window full -> dispatches nothing
+    assert.deepEqual(
+      selectParagraphsToDispatch({
+        missingIndices: [0, 1, 2, 3],
+        completedKeys: keys,
+        inFlightKeys: inFlight,
+        failedKeys: failed,
+        maxInFlight: 3,
+      }),
+      [],
+    );
+
+    // Paragraph 0 completes -> slot opens, dispatches only [3]
+    inFlight.delete("k0");
+    const wave2 = selectParagraphsToDispatch({
+      missingIndices: [1, 2, 3],
+      completedKeys: keys,
+      inFlightKeys: inFlight,
+      failedKeys: failed,
+      maxInFlight: 3,
+    });
+    assert.deepEqual(wave2, [3]);
+    inFlight.add("k3");
+
+    // Paragraph 1 fails, paragraphs 2 & 3 finish -> failed key skipped, returns []
+    inFlight.delete("k1");
+    failed.add("k1");
+    inFlight.delete("k2");
+    inFlight.delete("k3");
+    assert.deepEqual(
+      selectParagraphsToDispatch({
+        missingIndices: [1],
+        completedKeys: keys,
+        inFlightKeys: inFlight,
+        failedKeys: failed,
+        maxInFlight: 3,
+      }),
+      [],
+    );
+  });
+
+  it("selectParagraphsToDispatch drains a 20-paragraph reasoning block smoothly at concurrency 3 without stalling on failures", () => {
+    const total = 20;
+    const keys = Array.from({ length: total }, (_, i) => `k${i}`);
+    const cached = new Set<string>();
+    const inFlight = new Set<string>();
+    const failed = new Set<string>();
+    const dispatchedOrder: number[] = [];
+
+    const missing = () =>
+      keys.map((key, index) => (cached.has(key) ? -1 : index)).filter((index) => index >= 0);
+
+    // First round dispatches [0, 1, 2]
+    const firstBatch = selectParagraphsToDispatch({
+      missingIndices: missing(),
+      completedKeys: keys,
+      inFlightKeys: inFlight,
+      failedKeys: failed,
+      maxInFlight: 3,
+    });
+    assert.deepEqual(firstBatch, [0, 1, 2]);
+    for (const idx of firstBatch) {
+      inFlight.add(keys[idx]);
+      dispatchedOrder.push(idx);
+    }
+
+    // Mark paragraph 5 pre-failed to ensure the scheduler skips over failed segments cleanly
+    failed.add(keys[5]);
+
+    // Drain one completion at a time until nothing remains
+    while (inFlight.size > 0) {
+      assert.ok(inFlight.size <= 3, "in-flight count must never exceed maxInFlight=3");
+      const finishedKey = inFlight.values().next().value;
+      assert.ok(finishedKey !== undefined);
+      inFlight.delete(finishedKey);
+      if (finishedKey === keys[10]) {
+        // Simulate mid-flight failure on paragraph 10
+        failed.add(finishedKey);
+      } else {
+        cached.add(finishedKey);
+      }
+
+      const nextBatch = selectParagraphsToDispatch({
+        missingIndices: missing(),
+        completedKeys: keys,
+        inFlightKeys: inFlight,
+        failedKeys: failed,
+        maxInFlight: 3,
+      });
+      assert.ok(nextBatch.length <= 1, "one freed slot should dispatch at most one replacement");
+      for (const idx of nextBatch) {
+        inFlight.add(keys[idx]);
+        dispatchedOrder.push(idx);
+      }
+    }
+
+    // Every non-pre-failed paragraph was dispatched in strict ascending order, and final dispatch is []
+    const expectedOrder = Array.from({ length: total }, (_, i) => i).filter((i) => i !== 5);
+    assert.deepEqual(dispatchedOrder, expectedOrder);
+    assert.deepEqual(
+      selectParagraphsToDispatch({
+        missingIndices: missing(),
+        completedKeys: keys,
+        inFlightKeys: inFlight,
+        failedKeys: failed,
+        maxInFlight: 3,
+      }),
+      [],
+    );
+  });
+
+  it("chunkCacheLookupItems slices 0, 64, 65, and 130 items within the 64-item RPC limit", () => {
+    assert.deepEqual(chunkCacheLookupItems([]), []);
+
+    const items64 = Array.from({ length: 64 }, (_, i) => i);
+    const chunks64 = chunkCacheLookupItems(items64);
+    assert.equal(chunks64.length, 1);
+    assert.equal(chunks64[0].length, 64);
+    assert.deepEqual(chunks64[0], items64);
+
+    const items65 = Array.from({ length: 65 }, (_, i) => i);
+    const chunks65 = chunkCacheLookupItems(items65);
+    assert.deepEqual(
+      chunks65.map((chunk) => chunk.length),
+      [64, 1],
+    );
+    assert.equal(chunks65[1][0], 64);
+
+    const items130 = Array.from({ length: 130 }, (_, i) => i);
+    const chunks130 = chunkCacheLookupItems(items130);
+    assert.deepEqual(
+      chunks130.map((chunk) => chunk.length),
+      [64, 64, 2],
+    );
+    assert.deepEqual(chunks130.flat(), items130);
   });
 });

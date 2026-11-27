@@ -66,9 +66,9 @@ export default function contribute(server: PluginServerContext) {
     await ready;
     return translator.translateOnce(input);
   });
-  server.handle(translationLookupCacheRpc, async ({ texts, targetLanguage }) => {
+  server.handle(translationLookupCacheRpc, async ({ texts, targetLanguage, contextHints }) => {
     await ready;
-    return { results: await translator.lookupCache(texts, targetLanguage) };
+    return { results: await translator.lookupCache(texts, targetLanguage, contextHints) };
   });
   server.handle(translationTestConnectionRpc, async (overrides) => {
     await ready;

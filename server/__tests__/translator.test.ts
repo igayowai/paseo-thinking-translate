@@ -281,6 +281,47 @@ test("uses cache hits, bypasses hits for force refresh, and skips same-language 
   assert.equal(requests, 2);
 });
 
+test("looks up persisted streaming translations by context and falls back to context-free entries", async (t) => {
+  const contextHint = " Previous segment ";
+  const targetLanguage = startSettings.targetLanguage;
+  const contextualTranslation = "我会根据上文检查配置并验证结果。";
+  let requests = 0;
+  const fetch: typeof globalThis.fetch = async (_request, init) => {
+    if (++requests === 1) return jsonReply();
+    const transport = mockStream(init?.signal);
+    transport.sendDelta(contextualTranslation);
+    transport.close();
+    return transport.response;
+  };
+  const { translator, credentials, root } = await makeTranslator(t, fetch);
+  assert.equal((await translator.translateOnce({ text, targetLanguage })).ok, true);
+  const events: TranslationStreamEvent[] = [];
+  await translator.streamTranslate({ text, targetLanguage, contextHint }, {
+    signal: new AbortController().signal,
+    push: (event) => { events.push(event); },
+  });
+  assert.equal(events.at(-1)?.type, "done");
+  await translator.dispose();
+
+  const reader = new Translator({ settings: startSettings, cache: new TranslationCache(root), credentials, fetch });
+  try {
+    const contextFreeHit = { hit: true, translatedText: translation, skipped: false, detectedLanguage: "en" };
+    assert.deepEqual(
+      await reader.lookupCache([text, text, text, other], targetLanguage, [null, contextHint, "prev", null]),
+      [
+        contextFreeHit,
+        { ...contextFreeHit, translatedText: contextualTranslation },
+        contextFreeHit,
+        { hit: false },
+      ],
+    );
+    assert.deepEqual(await reader.lookupCache([text, other]), [contextFreeHit, { hit: false }]);
+    assert.equal(requests, 2);
+  } finally {
+    await reader.dispose();
+  }
+});
+
 test("splits long prose into sequenced bounded requests and preserves oversized fenced code verbatim", async (t) => {
   const first = "We must check the config and review the test output. ".repeat(95).trim();
   const fenced = `\`\`\`text\n${"metadata payload\n".repeat(280)}\`\`\``;

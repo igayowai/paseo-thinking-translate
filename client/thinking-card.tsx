@@ -97,10 +97,19 @@ export function ThinkingCard({
       return t("card.titleError");
     }
     if (isTranslating) {
-      return isStreaming ? t("card.titleStreaming") : t("card.titleTranslating");
+      if (isStreaming) {
+        return t("card.titleStreaming");
+      }
+      if (translation.progress && translation.progress.total > 1) {
+        return t("card.titleTranslatingProgress", {
+          completed: translation.progress.completed,
+          total: translation.progress.total,
+        });
+      }
+      return t("card.titleTranslating");
     }
     return t("card.titleIdle");
-  }, [translation.status, isTranslating, isStreaming, t]);
+  }, [translation.status, translation.progress, isTranslating, isStreaming, t]);
 
   const headerIconName = useMemo(() => {
     if (translation.status === "error") return "AlertCircle";

@@ -136,6 +136,7 @@
   "card": {
     "titleStreaming": "思考中…",
     "titleTranslating": "翻译中…",
+    "titleTranslatingProgress": "翻译中 {{completed}}/{{total}}…",
     "titleIdle": "思考过程",
     "titleError": "翻译失败",
     "badgeSameLanguage": "已是目标语言",
