@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useId, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   compatFoldKeysRpc,
   compatStatusRpc,
@@ -7,6 +7,7 @@ import {
 } from "../shared/contracts.ts";
 import type { TranslationSettingsValues } from "../shared/settings.ts";
 import { reasoningFoldKey } from "../shared/text.ts";
+import { createReasoningLatestTracker } from "./reasoning-latest.ts";
 
 type KeyString = string;
 type VoidResult = void;
@@ -37,28 +38,11 @@ const agentLastFetchAt = new Map<KeyString, number>();
 const agentInFlight = new Set<KeyString>();
 let allFoldedKeys = new Set<KeyString>();
 
-// Per-agent latest reasoning card registry
-interface ReasoningRegistration {
-  readonly id: KeyString;
-  readonly timestampMs: number;
-  readonly isStreaming: boolean;
-  readonly order: number;
-}
-
-let registrationSeq = 0;
-const agentReasoningEntries = new Map<KeyString, Map<KeyString, ReasoningRegistration>>();
-const agentLatestListeners = new Map<KeyString, Set<() => void>>();
+// Monotonic per-agent latest reasoning tracker (never regresses on unmount)
+const reasoningLatestTracker = createReasoningLatestTracker();
 
 function emitStatus(): void {
   for (const listener of statusListeners) {
-    listener();
-  }
-}
-
-function emitLatestForAgent(agentId: KeyString): void {
-  const listeners = agentLatestListeners.get(agentId);
-  if (!listeners) return;
-  for (const listener of listeners) {
     listener();
   }
 }
@@ -128,13 +112,14 @@ export async function refreshVividCompatStatus(): Promise<VividCompatStatus> {
       if (!next.vividFoldEnabled) {
         const hadKeys = allFoldedKeys.size > 0;
         agentFoldKeys.clear();
+        agentLastFetchAt.clear();
         allFoldedKeys = new Set<KeyString>();
         if (hadKeys) {
           onFoldChangedCallback?.();
         }
       } else {
         // Re-fetch fold keys for currently observed agents
-        const agents = [...agentFoldKeys.keys(), ...agentReasoningEntries.keys()];
+        const agents = [...agentFoldKeys.keys(), ...agentLastFetchAt.keys()];
         const uniqueAgents = new Set<KeyString>(agents);
         for (const agentId of uniqueAgents) {
           requestAgentFoldKeys(agentId, { force: true });
@@ -209,12 +194,26 @@ export function useObserveAgentVividFold(
 ): void {
   const status = useVividCompatStatus();
   const prevPhaseRef = useRef(phase);
+  const prevVividFoldEnabledRef = useRef(status.vividFoldEnabled);
   const followUpTimerRef = useRef<NullableTimer>(null);
 
   useEffect(() => {
+    const wasVividFoldEnabled = prevVividFoldEnabledRef.current;
+    prevVividFoldEnabledRef.current = status.vividFoldEnabled;
+
     if (!respectVividFold || !status.vividFoldEnabled || !agentId) return;
+
+    if (!wasVividFoldEnabled) {
+      requestAgentFoldKeys(agentId, { force: true });
+      return;
+    }
+
+    if (phase === "complete" && agentLastFetchAt.has(agentId)) {
+      return;
+    }
+
     requestAgentFoldKeys(agentId);
-  }, [agentId, respectVividFold, status.vividFoldEnabled]);
+  }, [agentId, phase, respectVividFold, status.vividFoldEnabled]);
 
   useEffect(() => {
     const wasStreaming = prevPhaseRef.current === "streaming";
@@ -243,92 +242,44 @@ export function useObserveAgentVividFold(
   }, []);
 }
 
-function computeIsLatestForEntry(
-  agentId: KeyString,
-  entryId: KeyString,
-  isStreaming: boolean,
-): boolean {
-  if (isStreaming) return true;
-  const entries = agentReasoningEntries.get(agentId);
-  if (!entries || entries.size === 0) return false;
-  const self = entries.get(entryId);
-  if (!self) return false;
-  if (self.isStreaming) return true;
-
-  for (const other of entries.values()) {
-    if (other.id === entryId) continue;
-    if (other.isStreaming) return false;
-    if (other.timestampMs > self.timestampMs) return false;
-    if (other.timestampMs === self.timestampMs && other.order > self.order) return false;
-  }
-  return true;
-}
-
 /**
- * Tracks reasoning cards per agent so only the newest (or currently streaming) reasoning
- * block counts as "latest", matching Paseo native and vivid-activity expansion semantics.
+ * Tracks reasoning cards per agent with a monotonic high-water mark so only the newest
+ * (or currently streaming) reasoning block counts as "latest", without regressing when
+ * virtualized timeline lists unmount the latest card during upward scrolling.
  */
 export function useIsLatestReasoning(
   agentId: KeyString,
   timestamp: Date,
   isStreaming: boolean,
+  text: KeyString,
+  agentLastActivityMs?: number | null,
 ): boolean {
-  const entryId = useId();
-  const orderRef = useRef(0);
-  if (orderRef.current === 0) {
-    registrationSeq += 1;
-    orderRef.current = registrationSeq;
-  }
   const timestampMs = Number.isFinite(timestamp.getTime()) ? timestamp.getTime() : 0;
+  const identityKey = isStreaming ? "streaming" : reasoningFoldKey(text);
 
-  useEffect(() => {
-    let entries = agentReasoningEntries.get(agentId);
-    if (!entries) {
-      entries = new Map<KeyString, ReasoningRegistration>();
-      agentReasoningEntries.set(agentId, entries);
-    }
-    entries.set(entryId, {
-      id: entryId,
-      timestampMs,
-      isStreaming,
-      order: orderRef.current,
-    });
-    emitLatestForAgent(agentId);
-
-    return () => {
-      const current = agentReasoningEntries.get(agentId);
-      if (!current) return;
-      current.delete(entryId);
-      if (current.size === 0) {
-        agentReasoningEntries.delete(agentId);
-      }
-      emitLatestForAgent(agentId);
-    };
-  }, [agentId, entryId, timestampMs, isStreaming]);
+  reasoningLatestTracker.note({
+    agentId,
+    timestampMs,
+    identityKey,
+    isStreaming,
+    agentLastActivityMs,
+  });
 
   const subscribe = useCallback(
-    (listener: () => void) => {
-      let listeners = agentLatestListeners.get(agentId);
-      if (!listeners) {
-        listeners = new Set<() => void>();
-        agentLatestListeners.set(agentId, listeners);
-      }
-      listeners.add(listener);
-      return () => {
-        const current = agentLatestListeners.get(agentId);
-        if (!current) return;
-        current.delete(listener);
-        if (current.size === 0) {
-          agentLatestListeners.delete(agentId);
-        }
-      };
-    },
+    (listener: () => void) => reasoningLatestTracker.subscribe(agentId, listener),
     [agentId],
   );
 
   const getSnapshot = useCallback(
-    () => computeIsLatestForEntry(agentId, entryId, isStreaming),
-    [agentId, entryId, isStreaming],
+    () =>
+      reasoningLatestTracker.isLatest({
+        agentId,
+        timestampMs,
+        identityKey,
+        isStreaming,
+        agentLastActivityMs,
+      }),
+    [agentId, timestampMs, identityKey, isStreaming, agentLastActivityMs],
   );
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -436,8 +387,7 @@ export function bindVividCompat(
       agentLastFetchAt.clear();
       agentInFlight.clear();
       allFoldedKeys = new Set<KeyString>();
-      agentReasoningEntries.clear();
-      agentLatestListeners.clear();
+      reasoningLatestTracker.clear();
     }
   };
 }

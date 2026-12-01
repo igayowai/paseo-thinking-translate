@@ -1,6 +1,11 @@
-import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
+import {
+  useAgent,
+  useTranslation,
+  type PluginTimelineItemProps,
+} from "@getpaseo/plugin/client";
 import { copyText, Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { ThinkingTranslateItemData, TranslationErrorCode } from "../shared/contracts.ts";
 import { DISPLAY_MODES, type DisplayMode } from "../shared/settings.ts";
@@ -17,8 +22,14 @@ import {
 } from "./vivid-compat.ts";
 
 type NullableDisplayMode = DisplayMode | null;
+type NullableBoolean = boolean | null;
 type EnMessages = typeof messages.resources.en;
 type TranslateHook = typeof useTranslation<EnMessages>;
+
+function selectAgentLastActivityMs(agent: PluginAgentSnapshot): number | null {
+  const parsed = Date.parse(agent.lastActivityAt);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 
 function resolveErrorSummary(
   code: TranslationErrorCode,
@@ -53,9 +64,10 @@ export function ThinkingCard({
   const vividStatus = useVividCompatStatus();
   const { text, phase } = item.data;
   const isStreaming = phase === "streaming";
+  const agentLastActivityMs = useAgent(agentId, selectAgentLastActivityMs, Object.is);
 
   useObserveAgentVividFold(agentId, phase, settings.respectVividFold);
-  const isLatest = useIsLatestReasoning(agentId, timestamp, isStreaming);
+  const isLatest = useIsLatestReasoning(agentId, timestamp, isStreaming, text, agentLastActivityMs);
 
   const effectiveExpansionMode = useMemo(
     () => resolveEffectiveExpansionMode(settings, vividStatus),
@@ -70,13 +82,8 @@ export function ThinkingCard({
   });
 
   const [localDisplayMode, setLocalDisplayMode] = useState<NullableDisplayMode>(null);
-  const userToggledCollapseRef = useRef(false);
-  const [collapsed, setCollapsed] = useState(() => !autoExpanded);
-
-  useEffect(() => {
-    if (userToggledCollapseRef.current) return;
-    setCollapsed(!autoExpanded);
-  }, [autoExpanded]);
+  const [userCollapsedOverride, setUserCollapsedOverride] = useState<NullableBoolean>(null);
+  const collapsed = userCollapsedOverride ?? !autoExpanded;
 
   const effectiveDisplayMode: DisplayMode = localDisplayMode ?? settings.displayMode;
 
@@ -90,7 +97,7 @@ export function ThinkingCard({
   const isTranslating =
     translation.status === "translating" ||
     translation.status === "streaming" ||
-    translation.status === "checking_cache";
+    (!collapsed && translation.status === "checking_cache");
 
   const statusTitle = useMemo(() => {
     if (translation.status === "error") {
@@ -129,9 +136,8 @@ export function ThinkingCard({
   }, [translation.skipped, collapsed, isStreaming, isTranslating, t]);
 
   const handleToggleCollapse = useCallback(() => {
-    userToggledCollapseRef.current = true;
-    setCollapsed((prev) => !prev);
-  }, []);
+    setUserCollapsedOverride((prev) => !(prev ?? !autoExpanded));
+  }, [autoExpanded]);
 
   const handleCopy = useCallback(() => {
     let payload = text;
@@ -208,6 +214,7 @@ export function ThinkingCard({
         collapsedRow: {
           flexDirection: "row",
           alignItems: "center",
+          minHeight: layout.compact ? 32 : 34,
           gap: layout.compact ? 6 : 8,
           paddingHorizontal: layout.compact ? 10 : 12,
           paddingVertical: layout.compact ? 7 : 8,
@@ -215,12 +222,14 @@ export function ThinkingCard({
         collapsedTitle: {
           color: theme.colors.foreground,
           fontSize: layout.compact ? 12 : 12.5,
+          lineHeight: 18,
           fontWeight: "600",
           flexShrink: 0,
         },
         collapsedPreview: {
           color: theme.colors.foregroundMuted,
           fontSize: layout.compact ? 12 : 12.5,
+          lineHeight: 18,
           flex: 1,
           minWidth: 0,
         },
@@ -424,11 +433,11 @@ export function ThinkingCard({
           style={styles.collapsedRow}
         >
           <Icon name={headerIconName} size={13} color={headerIconColor} />
-          <Text style={styles.collapsedTitle} numberOfLines={1}>
+          <Text style={styles.collapsedTitle} numberOfLines={1} ellipsizeMode="tail">
             {statusTitle}
           </Text>
           {previewText ? (
-            <Text style={styles.collapsedPreview} numberOfLines={1}>
+            <Text style={styles.collapsedPreview} numberOfLines={1} ellipsizeMode="tail">
               {previewText}
             </Text>
           ) : null}

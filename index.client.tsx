@@ -2,7 +2,10 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import { ComposerTranslationToggle } from "./client/composer-toggle.tsx";
-import { createContributionSyncController } from "./client/contribution-sync.ts";
+import {
+  createContributionSyncController,
+  type ContributionSyncController,
+} from "./client/contribution-sync.ts";
 import { EmbeddedThinkingBody } from "./client/embedded-thinking-body.tsx";
 import { messages } from "./client/messages.ts";
 import { getReasoningBodySlotRegistry } from "./client/reasoning-slot.ts";
@@ -33,11 +36,12 @@ function nextDisplayMode(current: DisplayMode): DisplayMode {
 export default function contribute(client: PluginClientContext) {
   let disposed = false;
   let nudgeRegistration: PluginCleanup | null = null;
+  let contributionSync: ContributionSyncController | null = null;
 
   // Toggle a dummy renderer registration so Paseo's projection snapshot actually changes
   // even under React 19 batching (avoiding add+remove in the same synchronous tick).
   const nudge = () => {
-    if (disposed) return;
+    if (disposed || !contributionSync?.hasActiveTransformer()) return;
     if (nudgeRegistration) {
       const remove = nudgeRegistration;
       nudgeRegistration = null;
@@ -69,7 +73,7 @@ export default function contribute(client: PluginClientContext) {
   //   Vivid keeps 100% ownership of headers, timers, step counts, and turn folding.
   // - When Vivid slot is unavailable or respectVividFold is off, we register our standalone
   //   transformer and render ThinkingCard (still yielding legacy folded turns when applicable).
-  const contributionSync = createContributionSyncController({
+  const syncController = createContributionSyncController({
     getValues: () => getSettingsStoreSnapshot().values,
     slotRegistry,
     registerSlotProvider: () =>
@@ -113,9 +117,10 @@ export default function contribute(client: PluginClientContext) {
       }),
     nudge,
   });
+  contributionSync = syncController;
 
-  contributionSync.sync();
-  const unsubscribeStore = subscribeSettingsStore(contributionSync.sync);
+  syncController.sync();
+  const unsubscribeStore = subscribeSettingsStore(syncController.sync);
 
   const removeSettingsScreen = client.addSettingsScreen({
     id: "translation",
@@ -202,7 +207,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     disposed = true;
     unsubscribeStore();
-    contributionSync.dispose();
+    syncController.dispose();
     if (nudgeRegistration) {
       const remove = nudgeRegistration;
       nudgeRegistration = null;

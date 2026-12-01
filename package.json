@@ -1,7 +1,7 @@
 {
   "name": "paseo-thinking-translate",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Translates agent reasoning blocks in Paseo with paragraph-stable display, smart language skipping, persistent caching, and Vivid Activity slot integration.",
   "license": "MIT",
   "author": "kogekiplay",

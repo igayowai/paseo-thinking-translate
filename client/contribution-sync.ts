@@ -19,6 +19,7 @@ export interface ContributionSyncOptions {
 export interface ContributionSyncController {
   readonly sync: () => void;
   readonly dispose: () => void;
+  readonly hasActiveTransformer: () => boolean;
 }
 
 /**
@@ -138,8 +139,11 @@ export function createContributionSyncController(
     cleanupRegistrations();
   };
 
+  const hasActiveTransformer = (): boolean => removeTransformer !== null;
+
   return {
     sync,
     dispose,
+    hasActiveTransformer,
   };
 }

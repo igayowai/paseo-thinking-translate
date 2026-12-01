@@ -257,6 +257,7 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
     assert.equal(providerRegisterCount, 1);
     assert.equal(providerCleanupCount, 0);
     assert.equal(transformerActive, true);
+    assert.equal(controller.hasActiveTransformer(), true);
     assert.equal(transformerRegisterCount, 1);
     assert.equal(composerActive, true);
 
@@ -268,6 +269,7 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
       assert.equal(providerRegisterCount, cycle);
       assert.equal(providerCleanupCount, cycle);
       assert.equal(transformerActive, false);
+      assert.equal(controller.hasActiveTransformer(), false);
       assert.equal(transformerCleanupCount, cycle);
       assert.equal(composerActive, true);
 
@@ -277,6 +279,7 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
       assert.equal(providerRegisterCount, cycle + 1);
       assert.equal(providerCleanupCount, cycle);
       assert.equal(transformerActive, true);
+      assert.equal(controller.hasActiveTransformer(), true);
       assert.equal(transformerRegisterCount, cycle + 1);
       assert.equal(composerActive, true);
     }
@@ -286,6 +289,7 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
     assert.equal(slotRegistry.getActiveProvider(), null);
     assert.equal(providerCleanupCount, 4);
     assert.equal(transformerActive, false);
+    assert.equal(controller.hasActiveTransformer(), false);
     assert.equal(transformerCleanupCount, 4);
     assert.equal(composerActive, false);
     assert.equal(nudgeCount, 0);
@@ -355,6 +359,7 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
     assert.equal(slotRegistry.hasActiveHost(), true);
     assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
     assert.equal(transformerActive, false);
+    assert.equal(controller.hasActiveTransformer(), false);
     assert.equal(transformerRegisterCount, 0);
 
     // Host unregisters -> standalone transformer takes over while provider remains registered
@@ -364,17 +369,21 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
     assert.equal(slotRegistry.hasActiveHost(), false);
     assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
     assert.equal(transformerActive, true);
+    assert.equal(controller.hasActiveTransformer(), true);
     assert.equal(transformerRegisterCount, 1);
 
     // Host re-registers -> standalone transformer yields immediately
     const releaseHostAgain = slotRegistry.registerHost("vivid-activity");
     assert.equal(slotRegistry.hasActiveHost(), true);
     assert.equal(transformerActive, false);
+    assert.equal(controller.hasActiveTransformer(), false);
 
     // Simulate synchronous host registration while registerTransformer is mid-flight
     releaseHostAgain();
     assert.equal(transformerActive, true);
+    assert.equal(controller.hasActiveTransformer(), true);
     controller.dispose();
+    assert.equal(controller.hasActiveTransformer(), false);
     unsubscribeExternal();
   });
 
@@ -470,8 +479,60 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
     controller.sync();
     assert.equal(slotRegistry.getActiveProvider()?.id, "paseo-thinking-translate");
     assert.equal(transformerActive, true);
+    assert.equal(controller.hasActiveTransformer(), true);
 
     controller.dispose();
+  });
+
+  it("reports hasActiveTransformer() as false while Vivid host is active and true when no host is active", () => {
+    const slotRegistry = getReasoningBodySlotRegistry();
+    let settings: DynamicContributionSettings = {
+      enabled: true,
+      respectVividFold: true,
+      showComposerToggle: false,
+    };
+
+    const controller = createContributionSyncController({
+      getValues: () => settings,
+      slotRegistry,
+      registerSlotProvider: () =>
+        slotRegistry.registerProvider({
+          id: "paseo-thinking-translate",
+          priority: 10,
+          Component: DummyComponent,
+        }),
+      registerTransformer: () => () => {},
+      registerComposerItem: () => () => {},
+      nudge: () => {},
+    });
+
+    // Before first sync
+    assert.equal(controller.hasActiveTransformer(), false);
+
+    // No Vivid host active -> standalone transformer is active
+    controller.sync();
+    assert.equal(controller.hasActiveTransformer(), true);
+
+    // Vivid host activates with respectVividFold = true -> yields standalone transformer
+    const releaseHost = slotRegistry.registerHost("vivid-activity");
+    assert.equal(controller.hasActiveTransformer(), false);
+
+    // Turning respectVividFold off re-activates standalone transformer even while Vivid host exists
+    settings = { ...settings, respectVividFold: false };
+    controller.sync();
+    assert.equal(controller.hasActiveTransformer(), true);
+
+    // Turning respectVividFold back on yields again while Vivid host is active
+    settings = { ...settings, respectVividFold: true };
+    controller.sync();
+    assert.equal(controller.hasActiveTransformer(), false);
+
+    // Vivid host releases -> standalone transformer becomes active again
+    releaseHost();
+    assert.equal(controller.hasActiveTransformer(), true);
+
+    controller.dispose();
+    assert.equal(controller.hasActiveTransformer(), false);
   });
 });
 
