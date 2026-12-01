@@ -130,10 +130,9 @@ export function ThinkingCard({
   }, [translation.status, theme.colors]);
 
   const subtleBadge = useMemo(() => {
-    if (translation.skipped && !collapsed) return t("card.badgeSameLanguage");
     if (isStreaming && !isTranslating) return t("card.badgeStreaming");
     return null;
-  }, [translation.skipped, collapsed, isStreaming, isTranslating, t]);
+  }, [isStreaming, isTranslating, t]);
 
   const handleToggleCollapse = useCallback(() => {
     setUserCollapsedOverride((prev) => !(prev ?? !autoExpanded));

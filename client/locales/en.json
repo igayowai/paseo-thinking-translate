@@ -139,7 +139,6 @@
     "titleTranslatingProgress": "Translating {{completed}}/{{total}}…",
     "titleIdle": "Thinking",
     "titleError": "Translation failed",
-    "badgeSameLanguage": "Same language",
     "badgeStreaming": "Live",
     "viewTranslated": "Trans",
     "viewBilingual": "Dual",

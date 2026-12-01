@@ -322,15 +322,6 @@ export function EmbeddedThinkingBody({
                     : t("card.titleTranslating")}
               </Text>
             </View>
-          ) : translation.skipped ? (
-            <View style={styles.statusRow}>
-              <View style={styles.iconRail}>
-                <Icon name="Languages" size={11} color={theme.colors.foregroundMuted} />
-              </View>
-              <Text style={styles.statusText} numberOfLines={1}>
-                {t("card.badgeSameLanguage")}
-              </Text>
-            </View>
           ) : showManualTranslateButton ? (
             <Pressable
               accessibilityRole="button"
