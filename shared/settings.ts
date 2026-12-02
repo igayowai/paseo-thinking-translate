@@ -77,7 +77,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: "DeepSeek",
     provider: "openai-compatible",
     baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
+    model: "deepseek-v4-flash",
     apiKeyEnvVar: "DEEPSEEK_API_KEY",
     requiresApiKey: true,
   },
@@ -86,7 +86,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: "OpenRouter",
     provider: "openai-compatible",
     baseUrl: "https://openrouter.ai/api/v1",
-    model: "google/gemini-2.5-flash",
+    model: "google/gemini-3.5-flash-lite",
     apiKeyEnvVar: "OPENROUTER_API_KEY",
     requiresApiKey: true,
   },
@@ -113,7 +113,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: "Anthropic",
     provider: "anthropic",
     baseUrl: "https://api.anthropic.com",
-    model: "claude-3-5-haiku-latest",
+    model: "claude-haiku-5-5",
     apiKeyEnvVar: "ANTHROPIC_API_KEY",
     requiresApiKey: true,
   },
@@ -122,7 +122,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: "Google Gemini",
     provider: "gemini",
     baseUrl: "https://generativelanguage.googleapis.com",
-    model: "gemini-2.5-flash",
+    model: "gemini-3.5-flash-lite",
     apiKeyEnvVar: "GEMINI_API_KEY",
     requiresApiKey: true,
   },
@@ -143,14 +143,8 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
  */
 export function canonicalCredentialDestination(provider: ProviderKind, baseUrl: string): string | null {
   if (provider === "google-free") return "google-free:https://translate.googleapis.com";
-  const raw = baseUrl.trim();
-  if (!raw) return null;
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
+  const url = parseEndpointUrl(baseUrl);
+  if (!url) return null;
   if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return null;
   url.search = "";
   url.hash = "";
@@ -175,13 +169,15 @@ export function isEnvVarApprovedForDestination(input: {
   baseUrl: string;
   apiKeyEnvVar: string;
   approvedDestination: string;
+  approvedEnvVarName?: string;
 }): boolean {
   const destination = canonicalCredentialDestination(input.provider, input.baseUrl);
   const envVar = input.apiKeyEnvVar.trim();
   if (!destination || !envVar || input.provider === "google-free") return false;
   const approvedDestination = input.approvedDestination.trim();
+  const approvedEnvVarName = input.approvedEnvVarName?.trim();
   return approvedDestination
-    ? approvedDestination === destination
+    ? approvedDestination === destination && (!approvedEnvVarName || approvedEnvVarName === envVar)
     : defaultEnvVarForDestination(input.provider, input.baseUrl) === envVar;
 }
 
@@ -203,23 +199,63 @@ export function defaultModelForProvider(provider: ProviderKind): string {
     case "openai-compatible":
       return "gpt-4.1-mini";
     case "anthropic":
-      return "claude-3-5-haiku-latest";
+      return "claude-haiku-5-5";
     case "gemini":
-      return "gemini-2.5-flash";
+      return "gemini-3.5-flash-lite";
     case "google-free":
       return "gtx";
   }
 }
 
+function parseEndpointUrl(input: string): URL | null {
+  try {
+    const url = new URL(input.trim());
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidEndpointUrl(url: string): boolean {
+  return parseEndpointUrl(url) !== null;
+}
+
 export function isLocalEndpointUrl(url: string): boolean {
-  const trimmed = url.trim().toLowerCase();
-  return (
-    trimmed.startsWith("http://localhost") ||
-    trimmed.startsWith("http://127.0.0.1") ||
-    trimmed.startsWith("http://[::1]") ||
-    trimmed.startsWith("https://localhost") ||
-    trimmed.startsWith("https://127.0.0.1")
-  );
+  const endpoint = parseEndpointUrl(url);
+  return endpoint !== null && ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname.toLowerCase());
+}
+
+export function isHunyuanMtModel(model: string): boolean {
+  return /(?:^|\/)hunyuan-mt/i.test(model.trim());
+}
+
+export function providerUsesContextHint(provider: ProviderKind, model: string): boolean {
+  return provider !== "google-free" && !isHunyuanMtModel(model);
+}
+
+export function normalizeCacheBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  try {
+    const url = new URL(trimmed);
+    return `${url.origin.toLowerCase()}${url.pathname.replace(/\/+$/, "")}${url.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+export function computeTranslationProfileFingerprint(input: {
+  targetLanguage: TargetLanguage;
+  provider: ProviderKind;
+  baseUrl: string;
+  model: string;
+  customPrompt: string;
+  skipSameLanguage: boolean;
+}): string {
+  return JSON.stringify([
+    input.targetLanguage, input.provider, normalizeCacheBaseUrl(input.baseUrl),
+    input.model, input.customPrompt, input.skipSameLanguage,
+  ]);
 }
 
 export const translationSettingsSchema = z.object({
@@ -242,6 +278,7 @@ export const translationSettingsSchema = z.object({
   model: z.string().trim().max(256).default("gpt-4.1-mini"),
   apiKeyEnvVar: z.string().trim().max(128).default("OPENAI_API_KEY"),
   apiKeyEnvVarDestination: z.string().trim().max(512).default(""),
+  apiKeyEnvVarApprovedName: z.string().trim().max(128).default(""),
   customPrompt: z.string().max(2000).default(""),
   timeoutMs: z.number().int().min(3000).max(120000).default(30000),
   maxConcurrency: z.number().int().min(1).max(8).default(3),

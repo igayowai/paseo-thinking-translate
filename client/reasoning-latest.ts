@@ -10,6 +10,7 @@ export interface ReasoningLatestInput {
   readonly identityKey: string;
   readonly isStreaming: boolean;
   readonly agentLastActivityMs?: number | null;
+  readonly wasStreaming?: boolean;
 }
 
 export interface ReasoningLatestTrackerOptions {
@@ -120,7 +121,7 @@ export function createReasoningLatestTracker(
     if (!notifyScheduled) {
       notifyScheduled = true;
       const generation = clearGeneration;
-      queueMicrotask(() => {
+      void Promise.resolve().then(() => {
         if (generation !== clearGeneration) return;
         flushNotifications();
       });
@@ -145,12 +146,14 @@ export function createReasoningLatestTracker(
   }
 
   function note(input: ReasoningLatestInput): boolean {
-    const { agentId, identityKey, isStreaming, agentLastActivityMs } = input;
+    const { agentId, identityKey, isStreaming, agentLastActivityMs, wasStreaming } = input;
     if (!agentId) return false;
 
     const timestampMs = normalizeTimestampMs(input.timestampMs);
 
-    if (isHistoricalCompletedItem(timestampMs, isStreaming, agentLastActivityMs, historicalTailWindowMs)) {
+    if (
+      isHistoricalCompletedItem(timestampMs, isStreaming, agentLastActivityMs, historicalTailWindowMs)
+    ) {
       return false;
     }
 
@@ -169,34 +172,40 @@ export function createReasoningLatestTracker(
 
     if (timestampMs === prev.timestampMs) {
       if (isStreaming) {
-        if (!prev.isStreaming || prev.identityKey !== identityKey) {
+        // Streaming strictly beats complete at the same timestamp.
+        if (!prev.isStreaming) {
           touchHighWater(agentId, { timestampMs, identityKey, isStreaming: true });
           scheduleNotify(agentId);
           return true;
         }
+        // Both streaming at the same timestamp: keep the first locked streaming winner stable.
         touchHighWater(agentId, prev);
         return false;
       }
 
       if (prev.isStreaming) {
+        // An already-completed card mounting while another card streams at the same timestamp
+        // must not overwrite the active streaming winner.
+        if (wasStreaming === false) {
+          touchHighWater(agentId, prev);
+          return false;
+        }
         touchHighWater(agentId, { timestampMs, identityKey, isStreaming: false });
         scheduleNotify(agentId);
         return true;
       }
 
-      // Both completed with the same timestamp: keep the first locked winner stable
+      // Both completed with the same timestamp: keep the first locked winner stable.
       touchHighWater(agentId, prev);
       return false;
     }
 
-    // Never regress below the monotonic high-water mark
+    // Never regress below the monotonic high-water mark.
     touchHighWater(agentId, prev);
     return false;
   }
 
   function isLatest(input: ReasoningLatestInput): boolean {
-    if (input.isStreaming) return true;
-
     const timestampMs = normalizeTimestampMs(input.timestampMs);
     if (
       isHistoricalCompletedItem(
@@ -211,10 +220,19 @@ export function createReasoningLatestTracker(
 
     if (!input.agentId) return false;
     const hw = highWater.get(input.agentId);
-    if (!hw) return false;
-    if (hw.isStreaming) return false;
+    if (!hw) {
+      // Before useLayoutEffect commits note() on a fresh agent, treat a non-historical card
+      // as provisionally latest so the first frame avoids collapsed -> expanded flicker.
+      return true;
+    }
     if (timestampMs < hw.timestampMs) return false;
     if (timestampMs > hw.timestampMs) return true;
+
+    // Equal timestamp: streaming strictly beats complete, and equal states match identityKey
+    // so two distinct cards are never both considered latest.
+    if (input.isStreaming !== hw.isStreaming) {
+      return input.isStreaming;
+    }
     return hw.identityKey === input.identityKey;
   }
 

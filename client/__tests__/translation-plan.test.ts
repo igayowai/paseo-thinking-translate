@@ -15,17 +15,22 @@ import {
   chunkCacheLookupItems,
   ClientTranslationCache,
   computeCacheHitRate,
+  computeLiveTailDebounceDelay,
   computeProfileFingerprint,
   DEFAULT_MIN_ACTIVE_DELTA,
   formatBytes,
   isEndpointKeyless,
+  MAX_SERVER_TEXT_CHARS,
+  normalizeWholeTextParagraphBreaks,
   planIncrementalTranslation,
   resolveApiKeyEnvVarForEndpointChange,
+  resolveCredentialKeyRequired,
   resolveEffectiveStreamStyle,
   selectParagraphsToDispatch,
   shouldAllowUpstreamTranslation,
   shouldTriggerActiveTailTranslation,
   shouldUseWholeTextPath,
+  splitOversizedParagraphs,
   type TranslationCacheProfile,
 } from "../translation-plan.ts";
 
@@ -70,6 +75,25 @@ describe("computeProfileFingerprint & buildParagraphCacheKey", () => {
       "First paragraph",
     );
     assert.notEqual(keyA, keyB);
+
+    // URL pathname case must remain significant while host/scheme are normalized
+    assert.equal(
+      computeProfileFingerprint({ ...BASE_PROFILE, baseUrl: "HTTPS://API.OPENAI.COM/v1/" }),
+      base,
+    );
+    assert.notEqual(
+      computeProfileFingerprint({ ...BASE_PROFILE, baseUrl: "https://api.openai.com/V1" }),
+      base,
+    );
+
+    // Context hints affect keys for general LLM providers, but not Hunyuan-MT / Google Free
+    const keyWithCtxA = buildParagraphCacheKey(base, "Next step", "Previous A", true);
+    const keyWithCtxB = buildParagraphCacheKey(base, "Next step", "Previous B", true);
+    assert.notEqual(keyWithCtxA, keyWithCtxB);
+
+    const keyIgnoredCtxA = buildParagraphCacheKey(base, "Next step", "Previous A", false);
+    const keyIgnoredCtxB = buildParagraphCacheKey(base, "Next step", "Previous B", false);
+    assert.equal(keyIgnoredCtxA, keyIgnoredCtxB);
   });
 });
 
@@ -521,14 +545,16 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
     assert.ok(split.paragraphs[4].includes("因此需要继续排查。"));
   });
 
-  it("gates out-of-order concurrent completions while earlier paragraphs are in flight", () => {
+  it("falls back in-place to source paragraphs for in-flight, failed, queued, and live tail slots (1:1 alignment)", () => {
     const cache = new ClientTranslationCache(32);
     const fp = computeProfileFingerprint(BASE_PROFILE);
+    const completed = ["Para 0", "Para 1"];
     const k0 = buildParagraphCacheKey(fp, "Para 0");
-    const k1 = buildParagraphCacheKey(fp, "Para 1");
-    const kActive = buildParagraphCacheKey(fp, "Para 2 active");
+    const k1 = buildParagraphCacheKey(fp, "Para 1", "Para 0");
+    const kActive = buildParagraphCacheKey(fp, "Para 2 active", "Para 1");
 
-    // k1 returns before k0; k0 is still in flight
+    // k1 returns before k0 while k0 is still in flight -> slot 0 falls back in-place to "Para 0",
+    // keeping total paragraph count 1:1 and Vivid step indices aligned!
     cache.set(k1, {
       translatedText: "第二段译文",
       skipped: false,
@@ -537,6 +563,8 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
     const inFlight = new Set([k0]);
 
     const whileK0InFlight = assembleDisplayTranslation({
+      completed,
+      active: "Para 2 active",
       completedKeys: [k0, k1],
       activeKey: kActive,
       cache,
@@ -546,10 +574,12 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       liveActiveParagraphIndex: 2,
       inFlightCompletedKeys: inFlight,
     });
-    assert.equal(whileK0InFlight.text, "");
-    assert.equal(whileK0InFlight.hasAnyTranslation, false);
+    assert.equal(whileK0InFlight.text, "Para 0\n\n第二段译文\n\n第三段实时译文");
+    assert.equal(whileK0InFlight.hasAnyTranslation, true);
+    assert.equal(whileK0InFlight.allFromCache, false);
+    assert.equal(whileK0InFlight.allSkipped, false);
 
-    // Once k0 finishes and leaves inFlight, output is strictly ordered [k0, k1]
+    // Once k0 finishes, output has both translated segments in order
     inFlight.delete(k0);
     cache.set(k0, {
       translatedText: "第一段译文",
@@ -558,6 +588,8 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
     });
 
     const afterK0Done = assembleDisplayTranslation({
+      completed,
+      active: null,
       completedKeys: [k0, k1],
       activeKey: null,
       cache,
@@ -570,9 +602,11 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
     assert.equal(afterK0Done.text, "第一段译文\n\n第二段译文");
     assert.equal(afterK0Done.hasAnyTranslation, true);
 
-    // If k0 failed (removed from cache and no longer in flight), k1 is NOT blocked
+    // If k0 failed, k0 falls back in-place to original source text so zero content is lost
     cache.delete(k0);
     const afterK0Failed = assembleDisplayTranslation({
+      completed,
+      active: null,
       completedKeys: [k0, k1],
       activeKey: null,
       cache,
@@ -582,8 +616,55 @@ describe("planIncrementalTranslation & assembleDisplayTranslation", () => {
       liveActiveParagraphIndex: null,
       inFlightCompletedKeys: inFlight,
     });
-    assert.equal(afterK0Failed.text, "第二段译文");
+    assert.equal(afterK0Failed.text, "Para 0\n\n第二段译文");
     assert.equal(afterK0Failed.hasAnyTranslation, true);
+
+    // Paragraph mode streaming: settled paragraph #0 translated + active tail stays visible in-place
+    cache.set(k0, {
+      translatedText: "第一段译文",
+      skipped: false,
+      fromCache: true,
+    });
+    const paragraphModeTail = assembleDisplayTranslation({
+      completed: ["Para 0"],
+      active: "Still typing paragraph 1...",
+      completedKeys: [k0],
+      activeKey: buildParagraphCacheKey(fp, "Still typing paragraph 1...", "Para 0"),
+      cache,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "",
+      liveActiveParagraphIndex: null,
+    });
+    assert.equal(paragraphModeTail.text, "第一段译文\n\nStill typing paragraph 1...");
+    assert.equal(paragraphModeTail.allFromCache, false);
+    assert.equal(paragraphModeTail.allSkipped, false);
+
+    // 15-paragraph reasoning with only paragraph 0 translated keeps all 15 paragraphs (no 15->1 height collapse)
+    const fifteen = Array.from({ length: 15 }, (_, idx) => `Step ${idx + 1} source`);
+    const fifteenKeys = fifteen.map((p, idx) =>
+      buildParagraphCacheKey(fp, p, buildContextHint(fifteen, idx)),
+    );
+    const cache15 = new ClientTranslationCache(32);
+    cache15.set(fifteenKeys[0], {
+      translatedText: "第 1 步译文",
+      skipped: false,
+      fromCache: false,
+    });
+    const assembled15 = assembleDisplayTranslation({
+      completed: fifteen,
+      active: null,
+      completedKeys: fifteenKeys,
+      activeKey: null,
+      cache: cache15,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "",
+    });
+    const split15 = splitReasoningParagraphs(assembled15.text);
+    assert.equal(split15.paragraphs.length, 15);
+    assert.equal(split15.paragraphs[0], "第 1 步译文");
+    assert.equal(split15.paragraphs[14], "Step 15 source");
   });
 
   it("detects when all segments are skipped as same-language", () => {
@@ -1038,6 +1119,96 @@ describe("progressive long-form scheduling helpers", () => {
       chunks130.map((chunk) => chunk.length),
       [64, 64, 2],
     );
+    assert.equal(chunks130.flat().length, 130);
     assert.deepEqual(chunks130.flat(), items130);
+  });
+
+  it("enforces live max-wait cap, splits >100k segments safely, normalizes whole-text hits, and resolves authoritative keyRequired", () => {
+    // Live debounce max-wait cap = max(debounceMs * 2, 2500)
+    assert.equal(
+      computeLiveTailDebounceDelay({ debounceMs: 1000, nowMs: 1000, firstDirtyAtMs: 1000 }),
+      1000,
+    );
+    assert.equal(
+      computeLiveTailDebounceDelay({ debounceMs: 1000, nowMs: 3200, firstDirtyAtMs: 1000 }),
+      300,
+    );
+    assert.equal(
+      computeLiveTailDebounceDelay({ debounceMs: 1000, nowMs: 3600, firstDirtyAtMs: 1000 }),
+      0,
+    );
+
+    // Oversized paragraph (>100k chars) splits along line boundaries into <=90k chunks while keeping fenced code intact
+    const proseLines = Array.from({ length: 1200 }, (_, i) => `Line ${i}: ${"a".repeat(90)}`);
+    const oversized = [
+      ...proseLines.slice(0, 600),
+      "```ts",
+      "const keepIntact = true;",
+      "```",
+      ...proseLines.slice(600),
+    ].join("\n");
+    assert.ok(oversized.length > MAX_SERVER_TEXT_CHARS);
+    const split = splitOversizedParagraphs([oversized]);
+    assert.ok(split.length >= 2);
+    for (const chunk of split) {
+      assert.ok(chunk.length <= 90_000);
+    }
+    assert.ok(split.some((chunk) => chunk.includes("```ts\nconst keepIntact = true;\n```")));
+
+    // Oversized single paragraph never routes to whole-text path
+    assert.equal(
+      shouldUseWholeTextPath({
+        phase: "complete",
+        trimmedText: oversized,
+        paragraphCount: 1,
+        hasWholeCacheHit: false,
+        hasIncrementalHistory: false,
+      }),
+      false,
+    );
+
+    // Whole-text normalization preserves single-paragraph 1:1 integrity and collapses extra multi-paragraph gaps
+    assert.equal(
+      normalizeWholeTextParagraphBreaks("第一行\n\n第二行", 1),
+      "第一行\n第二行",
+    );
+    assert.equal(
+      normalizeWholeTextParagraphBreaks("段落一\n\n\n\n段落二\n\n```ts\na\n\n\nb\n```", 2),
+      "段落一\n\n段落二\n\n```ts\na\n\n\nb\n```",
+    );
+
+    // Server keyRequired takes precedence over local fallback
+    assert.equal(
+      resolveCredentialKeyRequired({
+        provider: "openai-compatible",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        keyRequiredFromServer: true,
+      }),
+      true,
+    );
+    assert.equal(
+      resolveCredentialKeyRequired({
+        provider: "anthropic",
+        baseUrl: "http://127.0.0.1:8080",
+        keyRequiredFromServer: undefined,
+      }),
+      true,
+    );
+    assert.equal(
+      resolveCredentialKeyRequired({
+        provider: "openai-compatible",
+        baseUrl: "http://localhost.evil.com/v1",
+        keyRequiredFromServer: undefined,
+      }),
+      true,
+    );
+    assert.equal(
+      resolveCredentialKeyRequired({
+        provider: "openai-compatible",
+        baseUrl: "https://[::1]:11434/v1",
+        keyRequiredFromServer: undefined,
+      }),
+      false,
+    );
   });
 });

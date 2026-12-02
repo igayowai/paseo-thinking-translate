@@ -5,20 +5,27 @@ import {
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { ThinkingTranslateItemData, TranslationErrorCode } from "../shared/contracts.ts";
 import { DISPLAY_MODES, type DisplayMode } from "../shared/settings.ts";
-import { extractPreviewLine, normalizeReasoningMarkdown } from "../shared/text.ts";
+import {
+  extractPreviewLine,
+  normalizeReasoningMarkdown,
+  reasoningFoldKey,
+} from "../shared/text.ts";
 import { messages } from "./messages.ts";
-import { openPluginSettings, useTranslationSettingsStore } from "./settings-store.ts";
+import {
+  useClientRuntime,
+  useRuntimeIsLatestReasoning,
+  useRuntimeObserveAgentVividFold,
+  useRuntimeSettingsValues,
+  useRuntimeVividCompatStatus,
+} from "./runtime-context.tsx";
 import { useThinkingTranslation } from "./use-thinking-translation.ts";
 import {
   resolveEffectiveExpansionMode,
   shouldExpandReasoningCard,
-  useIsLatestReasoning,
-  useObserveAgentVividFold,
-  useVividCompatStatus,
 } from "./vivid-compat.ts";
 
 type NullableDisplayMode = DisplayMode | null;
@@ -29,6 +36,10 @@ type TranslateHook = typeof useTranslation<EnMessages>;
 function selectAgentLastActivityMs(agent: PluginAgentSnapshot): number | null {
   const parsed = Date.parse(agent.lastActivityAt);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function selectAgentIsRunning(agent: PluginAgentSnapshot): boolean {
+  return agent.status === "running";
 }
 
 function resolveErrorSummary(
@@ -60,14 +71,22 @@ export function ThinkingCard({
 }: PluginTimelineItemProps<ThinkingTranslateItemData>) {
   const { t } = useTranslation(messages);
   const toast = useToast();
-  const { values: settings } = useTranslationSettingsStore();
-  const vividStatus = useVividCompatStatus();
+  const runtime = useClientRuntime();
+  const { values: settings } = useRuntimeSettingsValues();
+  const vividStatus = useRuntimeVividCompatStatus();
   const { text, phase } = item.data;
   const isStreaming = phase === "streaming";
   const agentLastActivityMs = useAgent(agentId, selectAgentLastActivityMs, Object.is);
+  const agentIsRunning = useAgent(agentId, selectAgentIsRunning, Object.is) ?? false;
 
-  useObserveAgentVividFold(agentId, phase, settings.respectVividFold);
-  const isLatest = useIsLatestReasoning(agentId, timestamp, isStreaming, text, agentLastActivityMs);
+  useRuntimeObserveAgentVividFold(agentId, phase, settings.respectVividFold, agentIsRunning);
+  const isLatest = useRuntimeIsLatestReasoning(
+    agentId,
+    timestamp,
+    isStreaming,
+    text,
+    agentLastActivityMs,
+  );
 
   const effectiveExpansionMode = useMemo(
     () => resolveEffectiveExpansionMode(settings, vividStatus),
@@ -81,10 +100,56 @@ export function ThinkingCard({
     expandWhileStreaming: settings.expandWhileStreaming,
   });
 
-  const [localDisplayMode, setLocalDisplayMode] = useState<NullableDisplayMode>(null);
-  const [userCollapsedOverride, setUserCollapsedOverride] = useState<NullableBoolean>(null);
-  const collapsed = userCollapsedOverride ?? !autoExpanded;
+  const overrideCache = runtime.settingsStore.cardOverrideCache;
+  const completedOverrideKey = useMemo(
+    () => (isStreaming ? "" : `${agentId}\u0000${reasoningFoldKey(text)}`),
+    [agentId, isStreaming, text],
+  );
 
+  const [localDisplayMode, setLocalDisplayMode] = useState<NullableDisplayMode>(() =>
+    completedOverrideKey ? (overrideCache.get(completedOverrideKey)?.displayMode ?? null) : null,
+  );
+  const [userCollapsedOverride, setUserCollapsedOverride] = useState<NullableBoolean>(() =>
+    completedOverrideKey ? (overrideCache.get(completedOverrideKey)?.collapsed ?? null) : null,
+  );
+
+  const prevOverrideKeyRef = useRef(completedOverrideKey);
+  const prevIsStreamingRef = useRef(isStreaming);
+
+  useEffect(() => {
+    const wasStreaming = prevIsStreamingRef.current;
+    const prevKey = prevOverrideKeyRef.current;
+    prevIsStreamingRef.current = isStreaming;
+    prevOverrideKeyRef.current = completedOverrideKey;
+
+    if (!completedOverrideKey || completedOverrideKey === prevKey) {
+      return;
+    }
+
+    if (wasStreaming && !isStreaming) {
+      // Carry forward any user choice made during streaming onto the stabilized completed key
+      if (userCollapsedOverride !== null || localDisplayMode !== null) {
+        overrideCache.set(completedOverrideKey, {
+          ...(userCollapsedOverride !== null ? { collapsed: userCollapsedOverride } : {}),
+          ...(localDisplayMode !== null ? { displayMode: localDisplayMode } : {}),
+        });
+      }
+      return;
+    }
+
+    // Recycled virtualized item pointing at a different completed card: restore cached overrides
+    const cached = overrideCache.get(completedOverrideKey);
+    setLocalDisplayMode(cached?.displayMode ?? null);
+    setUserCollapsedOverride(cached?.collapsed ?? null);
+  }, [
+    completedOverrideKey,
+    isStreaming,
+    overrideCache,
+    userCollapsedOverride,
+    localDisplayMode,
+  ]);
+
+  const collapsed = userCollapsedOverride ?? !autoExpanded;
   const effectiveDisplayMode: DisplayMode = localDisplayMode ?? settings.displayMode;
 
   const translation = useThinkingTranslation({
@@ -135,8 +200,24 @@ export function ThinkingCard({
   }, [isStreaming, isTranslating, t]);
 
   const handleToggleCollapse = useCallback(() => {
-    setUserCollapsedOverride((prev) => !(prev ?? !autoExpanded));
-  }, [autoExpanded]);
+    setUserCollapsedOverride((prev) => {
+      const next = !(prev ?? !autoExpanded);
+      if (completedOverrideKey) {
+        overrideCache.set(completedOverrideKey, { collapsed: next });
+      }
+      return next;
+    });
+  }, [autoExpanded, completedOverrideKey, overrideCache]);
+
+  const handleSelectDisplayMode = useCallback(
+    (mode: DisplayMode) => {
+      setLocalDisplayMode(mode);
+      if (completedOverrideKey) {
+        overrideCache.set(completedOverrideKey, { displayMode: mode });
+      }
+    },
+    [completedOverrideKey, overrideCache],
+  );
 
   const handleCopy = useCallback(() => {
     let payload = text;
@@ -181,21 +262,29 @@ export function ThinkingCard({
     layout.compact,
   ]);
 
-  const normalizedOriginal = useMemo(() => normalizeReasoningMarkdown(text), [text]);
+  // Skip body Markdown normalization while collapsed so virtualized scrolling stays cheap
+  const normalizedOriginal = useMemo(
+    () => (collapsed ? "" : normalizeReasoningMarkdown(text)),
+    [collapsed, text],
+  );
   const normalizedTranslated = useMemo(
     () =>
-      translation.hasTranslation
+      !collapsed && translation.hasTranslation
         ? normalizeReasoningMarkdown(translation.translatedText)
         : "",
-    [translation.hasTranslation, translation.translatedText],
+    [collapsed, translation.hasTranslation, translation.translatedText],
   );
 
   const showManualTranslateButton =
     !collapsed &&
     settings.mode === "manual" &&
     translation.status === "idle" &&
-    !translation.hasTranslation &&
+    translation.untranslatedCount > 0 &&
     text.trim().length > 0;
+
+  const manualTranslateLabel = translation.hasTranslation
+    ? t("card.translateRemainingAction")
+    : t("card.translateAction");
 
   const needsSettingsLink =
     translation.error?.code === "not_configured" || translation.error?.code === "auth_failed";
@@ -470,12 +559,12 @@ export function ThinkingCard({
           {showManualTranslateButton ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={t("card.translateAction")}
+              accessibilityLabel={manualTranslateLabel}
               onPress={translation.translateNow}
               style={styles.primaryChip}
             >
               <Icon name="Languages" size={11} color={theme.colors.foreground} />
-              <Text style={styles.primaryChipText}>{t("card.translateAction")}</Text>
+              <Text style={styles.primaryChipText}>{manualTranslateLabel}</Text>
             </Pressable>
           ) : null}
 
@@ -487,7 +576,7 @@ export function ThinkingCard({
                   key={mode}
                   accessibilityRole="button"
                   accessibilityState={{ selected: active }}
-                  onPress={() => setLocalDisplayMode(mode)}
+                  onPress={() => handleSelectDisplayMode(mode)}
                   style={[styles.segmentButton, active ? styles.segmentButtonActive : null]}
                 >
                   <Text style={active ? styles.segmentTextActive : styles.segmentText}>
@@ -544,7 +633,7 @@ export function ThinkingCard({
               {needsSettingsLink ? (
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => openPluginSettings("translation")}
+                  onPress={() => runtime.settingsStore.openPluginSettings("translation")}
                   style={styles.errorActionBtn}
                 >
                   <Text style={styles.errorActionText}>{t("card.openSettingsAction")}</Text>

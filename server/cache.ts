@@ -2,12 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CacheStats } from "../shared/contracts.ts";
-import type { ProviderKind, TargetLanguage } from "../shared/settings.ts";
+import { normalizeCacheBaseUrl, providerUsesContextHint, type ProviderKind, type TargetLanguage } from "../shared/settings.ts";
 import { pluginDataDirectory } from "./storage.ts";
+import { splitTranslationSource } from "./text.ts";
 
 const MEMORY_LIMIT = 500;
 const DISK_LIMIT = 1000;
 const FLUSH_DELAY_MS = 350;
+const LRU_FLUSH_DELAY_MS = 3000;
+const LRU_FLUSH_THRESHOLD = 16;
+const SNAPSHOT_TTL_MS = 10_000;
+const MAX_DISK_BYTES = 16 * 1024 * 1024;
 
 export interface CacheIdentity {
   text: string;
@@ -31,9 +36,14 @@ interface DiskSnapshot {
 }
 
 export function makeCacheKey(input: CacheIdentity): string {
+  const trimmed = input.text.trim();
+  const text = input.text.length === trimmed.length
+    ? trimmed
+    : splitTranslationSource(input.text).map((fragment) => fragment.text).join("");
   return createHash("sha256").update(JSON.stringify([
-    input.text.trim(), input.targetLanguage, input.provider, input.model, input.customPrompt,
-    input.contextHint ?? "", input.baseUrl?.trim().replace(/\/+$/, "") ?? "",
+    2, text, input.targetLanguage, input.provider, input.model, input.customPrompt,
+    providerUsesContextHint(input.provider, input.model) ? input.contextHint ?? "" : "",
+    normalizeCacheBaseUrl(input.baseUrl ?? ""),
   ])).digest("hex");
 }
 
@@ -63,9 +73,10 @@ export class TranslationCache {
   readonly #pending = new Map<string, CachedTranslation>();
   readonly #ready: Promise<void>;
   #writeQueue = Promise.resolve();
-  #timer: NodeJS.Timeout | undefined;
+  #flushTimer: { timer: NodeJS.Timeout; delayMs: number } | undefined;
+  #lruMoves = 0;
   #closePromise: Promise<void> | undefined;
-  #diskRead: { version: number; snapshot: Promise<DiskSnapshot> } | undefined;
+  #snapshotCache: { snapshot: Promise<DiskSnapshot>; timer: NodeJS.Timeout } | undefined;
   #newestDiskKey: string | undefined;
   #version = 0;
   #persistedVersion = 0;
@@ -81,13 +92,17 @@ export class TranslationCache {
   }
 
   #readDisk(): Promise<DiskSnapshot> {
-    if (this.#diskRead?.version === this.#persistedVersion) return this.#diskRead.snapshot;
-    const reading = { version: this.#persistedVersion, snapshot: this.#readSnapshot() };
-    this.#diskRead = reading;
-    void reading.snapshot.then(() => {
-      if (this.#diskRead === reading) this.#diskRead = undefined;
-    });
-    return reading.snapshot;
+    if (this.#closePromise) return this.#readSnapshot();
+    if (this.#snapshotCache) return this.#snapshotCache.snapshot;
+    const snapshot = this.#readSnapshot();
+    const timer = setTimeout(() => this.#invalidateSnapshot(), SNAPSHOT_TTL_MS);
+    this.#snapshotCache = { snapshot, timer: timer.unref() };
+    return snapshot;
+  }
+
+  #invalidateSnapshot(): void {
+    clearTimeout(this.#snapshotCache?.timer);
+    this.#snapshotCache = undefined;
   }
 
   async #readSnapshot(): Promise<DiskSnapshot> {
@@ -128,25 +143,32 @@ export class TranslationCache {
         this.#pending.delete(oldest.value);
       }
     }
-    this.#scheduleFlush();
+    this.#version += 1;
   }
 
-  async get(key: string): Promise<CachedTranslation | undefined> {
+  async get(key: string, options?: { readonly recordStats?: boolean }): Promise<CachedTranslation | undefined> {
     await this.#ready;
     let entry = this.#memory.get(key) ?? this.#pending.get(key);
-    if (!entry && this.#diskKeys.has(key)) {
+    while (!entry && this.#diskKeys.has(key)) {
+      const version = this.#persistedVersion;
       const { entries } = await this.#readDisk();
-      // A clear or write can finish while the disk read is in progress.
       entry = this.#memory.get(key) ?? this.#pending.get(key);
-      if (!entry && this.#diskKeys.has(key)) entry = entries.get(key);
+      if (version === this.#persistedVersion) {
+        if (!entry && this.#diskKeys.has(key)) entry = entries.get(key);
+        break;
+      }
     }
     if (entry === undefined) {
-      this.#misses += 1;
+      if (options?.recordStats !== false) this.#misses += 1;
       return undefined;
     }
-    this.#hits += 1;
+    if (options?.recordStats !== false) this.#hits += 1;
     put(this.#memory, key, entry, MEMORY_LIMIT);
-    if (!this.#closePromise && this.#newestDiskKey !== key && this.#diskKeys.has(key)) this.#touchDisk(key);
+    if (!this.#closePromise && this.#newestDiskKey !== key && this.#diskKeys.has(key)) {
+      this.#touchDisk(key);
+      this.#lruMoves += 1;
+      this.#scheduleFlush(this.#lruMoves >= LRU_FLUSH_THRESHOLD ? FLUSH_DELAY_MS : LRU_FLUSH_DELAY_MS);
+    }
     return entry;
   }
 
@@ -156,19 +178,19 @@ export class TranslationCache {
     put(this.#memory, key, entry, MEMORY_LIMIT);
     this.#pending.set(key, entry);
     this.#touchDisk(key);
+    this.#scheduleFlush(FLUSH_DELAY_MS);
     if (this.#pending.size >= MEMORY_LIMIT) await this.flush().catch(() => undefined);
   }
 
-  #scheduleFlush(): void {
-    this.#version += 1;
-    clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
+  #scheduleFlush(delayMs: number): void {
+    if (this.#flushTimer && this.#flushTimer.delayMs <= delayMs) return;
+    clearTimeout(this.#flushTimer?.timer);
+    const timer = setTimeout(() => {
       void this.flush().catch(() => {
         // Keep serving the in-memory cache. The next change or close will retry persistence.
       });
-    }, FLUSH_DELAY_MS);
-    this.#timer.unref();
+    }, delayMs);
+    this.#flushTimer = { timer: timer.unref(), delayMs };
   }
 
   async getStats(): Promise<CacheStats> {
@@ -191,13 +213,15 @@ export class TranslationCache {
     this.#hits = 0;
     this.#misses = 0;
     this.#version += 1;
+    this.#invalidateSnapshot();
     await this.flush();
   }
 
   async flush(): Promise<void> {
     await this.#ready;
-    clearTimeout(this.#timer);
-    this.#timer = undefined;
+    clearTimeout(this.#flushTimer?.timer);
+    this.#flushTimer = undefined;
+    this.#lruMoves = 0;
     const write = this.#writeQueue.then(() => this.#persist());
     this.#writeQueue = write.catch(() => undefined);
     try {
@@ -213,13 +237,19 @@ export class TranslationCache {
     const keys = [...this.#diskKeys];
     const pending = new Map(this.#pending);
     const previous = keys.length > pending.size ? (await this.#readDisk()).entries : undefined;
-    const entries: [string, CachedTranslation][] = [];
-    for (const key of keys) {
+    const retained: { key: string; json: string }[] = [];
+    let bytes = 2;
+    for (const key of keys.reverse()) {
       const entry = pending.get(key) ?? previous?.get(key);
-      if (entry) entries.push([key, entry]);
+      if (!entry) continue;
+      const json = JSON.stringify([key, entry]);
+      const size = Buffer.byteLength(json) + (retained.length > 0 ? 1 : 0);
+      if (bytes + size > MAX_DISK_BYTES) break;
+      retained.push({ key, json });
+      bytes += size;
     }
-    const contents = entries.length ? JSON.stringify(entries) : "";
-    if (entries.length) {
+    const contents = retained.length ? `[${retained.reverse().map(({ json }) => json).join(",")}]` : "";
+    if (retained.length) {
       const temporary = join(this.#directory, `.cache-${randomUUID()}.tmp`);
       await mkdir(this.#directory, { recursive: true, mode: 0o700 });
       try {
@@ -235,12 +265,19 @@ export class TranslationCache {
     for (const [key, value] of pending) {
       if (this.#pending.get(key) === value) this.#pending.delete(key);
     }
+    const persistedKeys = new Set(retained.map(({ key }) => key));
+    for (const key of keys) {
+      if (!persistedKeys.has(key) && !this.#pending.has(key)) this.#diskKeys.delete(key);
+    }
+    this.#newestDiskKey = [...this.#diskKeys].at(-1);
     this.#persistedVersion = version;
-    this.#diskEntries = entries.length;
-    this.#diskBytes = Buffer.byteLength(contents);
+    this.#invalidateSnapshot();
+    this.#diskEntries = retained.length;
+    this.#diskBytes = retained.length ? bytes : 0;
   }
 
   close(): Promise<void> {
+    this.#invalidateSnapshot();
     return this.#closePromise ??= this.flush();
   }
 }

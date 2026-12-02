@@ -305,9 +305,103 @@ describe("client/reasoning-latest.ts monotonic high-water tracker", () => {
     assert.equal(a1Notified, 1);
     assert.equal(tracker.getHighWater("agent-1"), null);
     assert.equal(tracker.getHighWater("agent-3"), null);
-    assert.equal(tracker.isLatest(a1Newer), false);
+    // On an empty tracker (first frame before useLayoutEffect commits note()), a non-historical
+    // card is provisionally latest so initial render avoids collapsed -> expanded flicker.
+    assert.equal(tracker.isLatest(a1Newer), true);
 
     unsub1();
     unsub2();
+  });
+
+  it("breaks same-timestamp ties strictly in favor of streaming and never marks two distinct cards latest", () => {
+    const tracker = createReasoningLatestTracker();
+    const agentId = "agent-stream-tie";
+    const sharedTs = 1_700_000_050_000;
+
+    const completedCard = {
+      agentId,
+      timestampMs: sharedTs,
+      identityKey: reasoningFoldKey("Completed block at same ms"),
+      isStreaming: false,
+      wasStreaming: false,
+    };
+    const streamingCardA = {
+      agentId,
+      timestampMs: sharedTs,
+      identityKey: "streaming:1",
+      isStreaming: true,
+    };
+    const streamingCardB = {
+      agentId,
+      timestampMs: sharedTs,
+      identityKey: "streaming:2",
+      isStreaming: true,
+    };
+
+    // Completed card commits first
+    assert.equal(tracker.note(completedCard), true);
+    assert.equal(tracker.isLatest(completedCard), true);
+    // Before streamingCardA commits in useLayoutEffect, first-frame check already sees it beat complete
+    assert.equal(tracker.isLatest(streamingCardA), true);
+
+    // Once streamingCardA commits, complete card is strictly demoted
+    assert.equal(tracker.note(streamingCardA), true);
+    assert.equal(tracker.isLatest(streamingCardA), true);
+    assert.equal(tracker.isLatest(completedCard), false);
+
+    // An unrelated already-completed card mounting at the same timestamp must NOT overwrite streamingCardA
+    const anotherCompleted = {
+      agentId,
+      timestampMs: sharedTs,
+      identityKey: reasoningFoldKey("Another completed block at same ms"),
+      isStreaming: false,
+      wasStreaming: false,
+    };
+    assert.equal(tracker.note(anotherCompleted), false);
+    assert.equal(tracker.isLatest(streamingCardA), true);
+    assert.equal(tracker.isLatest(anotherCompleted), false);
+
+    // A second streaming card at the exact same timestamp cannot also be latest simultaneously
+    assert.equal(tracker.note(streamingCardB), false);
+    assert.equal(tracker.isLatest(streamingCardA), true);
+    assert.equal(tracker.isLatest(streamingCardB), false);
+
+    // An older streaming card must NOT be marked latest when high-water is already newer
+    const olderStreaming = {
+      agentId,
+      timestampMs: sharedTs - 1000,
+      identityKey: "streaming:old",
+      isStreaming: true,
+    };
+    assert.equal(tracker.isLatest(olderStreaming), false);
+  });
+
+  it("provides accurate first-frame isLatest before note() commits in useLayoutEffect", () => {
+    const tracker = createReasoningLatestTracker();
+    const now = Date.parse("2026-12-02T12:00:00.000Z");
+
+    // Non-historical first card on a fresh agent -> provisionally true on frame 1
+    assert.equal(
+      tracker.isLatest({
+        agentId: "agent-fresh",
+        timestampMs: now - 5_000,
+        identityKey: reasoningFoldKey("Fresh thought"),
+        isStreaming: false,
+        agentLastActivityMs: now,
+      }),
+      true,
+    );
+
+    // Historical card on a fresh agent -> strictly false on frame 1
+    assert.equal(
+      tracker.isLatest({
+        agentId: "agent-fresh",
+        timestampMs: now - 10 * 60_000,
+        identityKey: reasoningFoldKey("Ancient thought"),
+        isStreaming: false,
+        agentLastActivityMs: now,
+      }),
+      false,
+    );
   });
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { detectLanguage, isAlreadyTargetLanguage } from "../language-detect.ts";
+import { collapseStrayParagraphBreaks, normalizeReasoningMarkdown, splitReasoningParagraphs } from "../../shared/text.ts";
 
 const examples = {
   "zh-CN": "我需要检查这个文件，然后测试修改后的代码。",
@@ -40,4 +41,42 @@ test("identifies inputs without prose", () => {
   for (const text of [" ", "42 --- 👍", "`inline code`", "https://example.test/a ./src/a.ts file.ts", "```js\n// Check the response\nfoo();\n```", "const total = sum(items);\nconsole.log(total);"]) {
     assert.equal(detectLanguage(text), "none", text);
   }
+});
+
+test("recognizes English contractions and Chinese prose around technical identifiers", () => {
+  assert.equal(detectLanguage("I’ll check the configuration, and we’ll verify that it’s correct."), "en");
+  assert.equal(detectLanguage("检查 useThinkingTranslation、SettingsScreen、credential_destination 和 API_KEY_APPROVED_NAME。"), "zh-CN");
+  assert.equal(detectLanguage("檢查 useThinkingTranslation、SettingsScreen、credential_destination 和 API_KEY_APPROVED_NAME。"), "zh-TW");
+  assert.equal(detectLanguage("We will check the case-sensitive configuration."), "en");
+});
+
+test("requires Chinese variant evidence and leaves mixed prose eligible for translation", () => {
+  assert.equal(detectLanguage("中心方法"), "unknown");
+  assert.equal(detectLanguage("日本東京"), "unknown");
+  assert.equal(detectLanguage("这這"), "unknown");
+  const chinese = "我需要检查这个文件，然后测试修改后的代码。".repeat(3);
+  assert.equal(detectLanguage(`${chinese} This is an English sentence and we should translate it.`), "unknown");
+  assert.equal(detectLanguage(`${chinese} This is for you.`), "unknown");
+  assert.equal(detectLanguage(`${chinese} Je dois vérifier cette configuration et faire les tests.`), "unknown");
+});
+
+test("recognizes a trailing blank paragraph separator only outside fenced code", () => {
+  assert.deepEqual(splitReasoningParagraphs("First.\n"), { paragraphs: ["First."], trailingBreak: false });
+  assert.deepEqual(splitReasoningParagraphs("First.\r\n \t\r\n\t"), { paragraphs: ["First."], trailingBreak: true });
+  assert.deepEqual(splitReasoningParagraphs("\n    first() \t\n\tsecond()  \n\n"), {
+    paragraphs: ["    first()\n\tsecond()"], trailingBreak: true,
+  });
+  const quoteFence = "> ````js\n> raw\n\n> ```\n\n> ````";
+  assert.deepEqual(splitReasoningParagraphs(`${quoteFence}\n\nNext.\n`), {
+    paragraphs: [quoteFence, "Next."], trailingBreak: false,
+  });
+  assert.equal(splitReasoningParagraphs(`${quoteFence.slice(0, -6)}\n\n`).trailingBreak, false);
+});
+
+test("repairs both emphasis boundaries while preserving quoted code fences", () => {
+  const unchanged = "> ~~~~md\n> 点击**「保存配置」**后\n\n> ~~~~";
+  const input = `${unchanged}\n\n点击**「保存配置」**后，按**“确认”**键并等待**‘完成’**提示`;
+  const normalized = `${unchanged}\n\n点击 **「保存配置」** 后，按 **“确认”** 键并等待 **‘完成’** 提示`;
+  assert.equal(normalizeReasoningMarkdown(input), normalized);
+  assert.equal(collapseStrayParagraphBreaks(normalized), normalized.replace("\n> ~~~~\n\n", "\n> ~~~~\n"));
 });

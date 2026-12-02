@@ -5,7 +5,7 @@ import {
 } from "./shared/contracts.ts";
 import {
   canonicalCredentialDestination, defaultBaseUrlForProvider, defaultEnvVarForDestination,
-  DEFAULT_TRANSLATION_SETTINGS, translationSettings,
+  DEFAULT_TRANSLATION_SETTINGS, translationSettings, translationSettingsSchema,
   type ProviderKind,
 } from "./shared/settings.ts";
 import { TranslationCache } from "./server/cache.ts";
@@ -15,25 +15,28 @@ import { isApprovedSavedEnvVar, Translator } from "./server/translator.ts";
 
 export default function contribute(server: PluginServerContext) {
   let settings = DEFAULT_TRANSLATION_SETTINGS;
+  let settingsState: "loading" | "ready" | "failed" = "loading";
   const cache = new TranslationCache();
   const credentials = new CredentialStore();
-  const translator = new Translator({ settings, cache, credentials });
+  const translator = new Translator({ settings, settingsReady: false, cache, credentials });
   const registration = server.registerSettings(translationSettings);
   let observedUpdate = false;
   let stopped = false;
-  const apply = (state: Awaited<ReturnType<typeof registration.read>>) => {
-    if (stopped || state.status !== "ready") return;
-    settings = state.values;
-    translator.updateSettings(settings);
+  const apply = (state?: Awaited<ReturnType<typeof registration.read>>) => {
+    if (stopped) return;
+    const parsed = state?.status === "ready" ? translationSettingsSchema.safeParse(state.values) : undefined;
+    if (parsed?.success) settings = parsed.data;
+    settingsState = parsed?.success ? "ready" : "failed";
+    translator.updateSettings(settings, settingsState === "ready");
   };
   const unsubscribe = registration.subscribe((state) => {
     observedUpdate = true;
     apply(state);
   });
-  const ready = registration.read().then((state) => {
+  void Promise.resolve().then(() => registration.read()).then((state) => {
     if (!observedUpdate) apply(state);
   }).catch(() => {
-    // Continue with defaults until a valid settings snapshot arrives.
+    if (!observedUpdate) apply();
   });
 
   const credentialTarget = (input: {
@@ -49,9 +52,7 @@ export default function contribute(server: PluginServerContext) {
         : settings.baseUrl;
     const apiKeyEnvVar = input.apiKeyEnvVar ?? settings.apiKeyEnvVar;
     const destination = canonicalCredentialDestination(provider, baseUrl);
-    const allowEnv = Boolean(
-      isApprovedSavedEnvVar(settings, provider, baseUrl, apiKeyEnvVar),
-    );
+    const allowEnv = settingsState === "ready" && isApprovedSavedEnvVar(settings, provider, baseUrl, apiKeyEnvVar);
     const allowEnvProbe = allowEnv || Boolean(
       destination && defaultEnvVarForDestination(provider, baseUrl) === apiKeyEnvVar.trim(),
     );
@@ -59,28 +60,18 @@ export default function contribute(server: PluginServerContext) {
   };
 
   server.handle(translationStreamSubscription, async (input, context) => {
-    await ready;
     await translator.streamTranslate(input, { push: (event) => context.push(event), signal: context.signal });
   });
-  server.handle(translationTranslateRpc, async (input) => {
-    await ready;
-    return translator.translateOnce(input);
-  });
+  server.handle(translationTranslateRpc, (input) => translator.translateOnce(input));
   server.handle(translationLookupCacheRpc, async ({ texts, targetLanguage, contextHints }) => {
-    await ready;
     return { results: await translator.lookupCache(texts, targetLanguage, contextHints) };
   });
-  server.handle(translationTestConnectionRpc, async (overrides) => {
-    await ready;
-    return translator.testConnection(overrides);
-  });
+  server.handle(translationTestConnectionRpc, (overrides) => translator.testConnection(overrides));
   server.handle(credentialStatusRpc, async ({ apiKeyEnvVar, provider, baseUrl }) => {
-    await ready;
     const target = credentialTarget({ apiKeyEnvVar, provider, baseUrl });
     return credentials.getCredentialStatus(target);
   });
   server.handle(credentialSetRpc, async ({ apiKey, apiKeyEnvVar, provider, baseUrl }) => {
-    await ready;
     const target = credentialTarget({ apiKeyEnvVar, provider, baseUrl });
     if (!target.destination || target.provider === "google-free") {
       throw new Error("API keys require a valid non-free translation destination.");
@@ -89,7 +80,6 @@ export default function contribute(server: PluginServerContext) {
     return credentials.getCredentialStatus(target);
   });
   server.handle(credentialClearRpc, async ({ apiKeyEnvVar, provider, baseUrl }) => {
-    await ready;
     const target = credentialTarget({ apiKeyEnvVar, provider, baseUrl });
     credentials.clearStoredKey(target.destination);
     return credentials.getCredentialStatus(target);

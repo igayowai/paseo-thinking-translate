@@ -1,13 +1,13 @@
 import { useTranslation } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { TranslationErrorCode } from "../shared/contracts.ts";
 import { DISPLAY_MODES, type DisplayMode } from "../shared/settings.ts";
-import { normalizeReasoningMarkdown } from "../shared/text.ts";
+import { normalizeReasoningMarkdown, reasoningFoldKey } from "../shared/text.ts";
 import { messages } from "./messages.ts";
 import type { ReasoningBodySlotProps } from "./reasoning-slot.ts";
-import { openPluginSettings, useTranslationSettingsStore } from "./settings-store.ts";
+import { useClientRuntime, useRuntimeSettingsValues } from "./runtime-context.tsx";
 import { useThinkingTranslation } from "./use-thinking-translation.ts";
 
 type NullableDisplayMode = DisplayMode | null;
@@ -41,6 +41,7 @@ function resolveErrorSummary(
  * stay 100% consistent with Vivid Activity.
  */
 export function EmbeddedThinkingBody({
+  agentId,
   text,
   phase,
   theme,
@@ -49,8 +50,52 @@ export function EmbeddedThinkingBody({
 }: ReasoningBodySlotProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
-  const { values: settings } = useTranslationSettingsStore();
-  const [localDisplayMode, setLocalDisplayMode] = useState<NullableDisplayMode>(null);
+  const runtime = useClientRuntime();
+  const { values: settings } = useRuntimeSettingsValues();
+  const isStreaming = phase === "streaming";
+
+  const overrideCache = runtime.settingsStore.cardOverrideCache;
+  const completedOverrideKey = useMemo(
+    () => (isStreaming ? "" : `${agentId}\u0000${reasoningFoldKey(text)}`),
+    [agentId, isStreaming, text],
+  );
+
+  const [localDisplayMode, setLocalDisplayMode] = useState<NullableDisplayMode>(() =>
+    completedOverrideKey ? (overrideCache.get(completedOverrideKey)?.displayMode ?? null) : null,
+  );
+  const prevOverrideKeyRef = useRef(completedOverrideKey);
+  const prevIsStreamingRef = useRef(isStreaming);
+
+  useEffect(() => {
+    const wasStreaming = prevIsStreamingRef.current;
+    const prevKey = prevOverrideKeyRef.current;
+    prevIsStreamingRef.current = isStreaming;
+    prevOverrideKeyRef.current = completedOverrideKey;
+
+    if (!completedOverrideKey || completedOverrideKey === prevKey) {
+      return;
+    }
+
+    if (wasStreaming && !isStreaming) {
+      if (localDisplayMode !== null) {
+        overrideCache.set(completedOverrideKey, { displayMode: localDisplayMode });
+      }
+      return;
+    }
+
+    const cached = overrideCache.get(completedOverrideKey);
+    setLocalDisplayMode(cached?.displayMode ?? null);
+  }, [completedOverrideKey, isStreaming, overrideCache, localDisplayMode]);
+
+  const handleSelectDisplayMode = useCallback(
+    (mode: DisplayMode) => {
+      setLocalDisplayMode(mode);
+      if (completedOverrideKey) {
+        overrideCache.set(completedOverrideKey, { displayMode: mode });
+      }
+    },
+    [completedOverrideKey, overrideCache],
+  );
 
   const effectiveDisplayMode: DisplayMode = localDisplayMode ?? settings.displayMode;
 
@@ -69,8 +114,12 @@ export function EmbeddedThinkingBody({
   const showManualTranslateButton =
     settings.mode === "manual" &&
     translation.status === "idle" &&
-    !translation.hasTranslation &&
+    translation.untranslatedCount > 0 &&
     text.trim().length > 0;
+
+  const manualTranslateLabel = translation.hasTranslation
+    ? t("card.translateRemainingAction")
+    : t("card.translateAction");
 
   const needsSettingsLink =
     translation.error?.code === "not_configured" || translation.error?.code === "auth_failed";
@@ -325,12 +374,12 @@ export function EmbeddedThinkingBody({
           ) : showManualTranslateButton ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={t("card.translateAction")}
+              accessibilityLabel={manualTranslateLabel}
               onPress={translation.translateNow}
               style={styles.manualChip}
             >
               <Icon name="Languages" size={11} color={theme.colors.foreground} />
-              <Text style={styles.manualChipText}>{t("card.translateAction")}</Text>
+              <Text style={styles.manualChipText}>{manualTranslateLabel}</Text>
             </Pressable>
           ) : (
             <View style={styles.statusRow}>
@@ -353,7 +402,7 @@ export function EmbeddedThinkingBody({
                   key={mode}
                   accessibilityRole="button"
                   accessibilityState={{ selected: active }}
-                  onPress={() => setLocalDisplayMode(mode)}
+                  onPress={() => handleSelectDisplayMode(mode)}
                   style={[styles.segmentButton, active ? styles.segmentButtonActive : null]}
                 >
                   <Text style={active ? styles.segmentTextActive : styles.segmentText}>
@@ -401,7 +450,7 @@ export function EmbeddedThinkingBody({
               {needsSettingsLink ? (
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => openPluginSettings("translation")}
+                  onPress={() => runtime.settingsStore.openPluginSettings("translation")}
                   style={styles.errorActionBtn}
                 >
                   <Text style={styles.errorActionText}>{t("card.openSettingsAction")}</Text>

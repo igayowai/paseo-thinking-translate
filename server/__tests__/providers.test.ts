@@ -122,6 +122,7 @@ test("Gemini escapes the model path and emits translated parts only", async () =
 test("Google Free splits by encoded size, requests no API key, and emits each translated segment", async () => {
   const text = "需要检查配置。📦 ".repeat(450).trim();
   const requested: string[] = [];
+  const statuses: boolean[] = [];
   const fetcher: typeof fetch = async (request, init) => {
     const url = new URL(String(request));
     assert.equal(url.origin, "https://translate.googleapis.com");
@@ -137,10 +138,120 @@ test("Google Free splits by encoded size, requests no API key, and emits each tr
     requested.push(query);
     return Response.json([[[query, query]]]);
   };
-  const deltas = await collect({ ...options, provider: "google-free", targetLanguage: "en", text }, fetcher);
+  const deltas = await collect({
+    ...options, provider: "google-free", targetLanguage: "en", text,
+    onCompleteStatus: (complete) => statuses.push(complete),
+  }, fetcher);
   assert.ok(requested.length > 1);
   assert.equal(deltas.length, requested.length);
   assert.equal(deltas.join(""), text);
+  assert.deepEqual(statuses, [true]);
+});
+
+test("only confirms complete SSE when the provider reports a successful terminal event", async () => {
+  const cases = [
+    ["openai-compatible", { choices: [{ delta: { content: "译文" } }] }, [
+      "[DONE]", { choices: [{ finish_reason: "stop" }] },
+    ]],
+    ["anthropic", { type: "content_block_delta", delta: { type: "text_delta", text: "译文" } }, [
+      { type: "message_stop" }, { delta: { stop_reason: "end_turn" } }, { delta: { stop_reason: "stop_sequence" } },
+    ]],
+    ["gemini", { candidates: [{ content: { parts: [{ text: "译文" }] } }] }, [
+      { candidates: [{ finishReason: "STOP" }] },
+    ]],
+  ] as const;
+
+  for (const [provider, delta, terminals] of cases) {
+    for (const terminal of [null, ...terminals]) {
+      const statuses: boolean[] = [];
+      const lines = [`data: ${JSON.stringify(delta)}`, ""];
+      if (terminal) lines.push(`data: ${typeof terminal === "string" ? terminal : JSON.stringify(terminal)}`, "");
+      assert.deepEqual(await collect({
+        ...options, provider, onCompleteStatus: (complete) => statuses.push(complete),
+      }, async () => sse(lines)), ["译文"], `${provider}: ${JSON.stringify(terminal)}`);
+      assert.deepEqual(statuses, [terminal !== null]);
+    }
+  }
+
+  const statuses: boolean[] = [];
+  await collect({ ...options, onCompleteStatus: (status) => statuses.push(status) },
+    async () => Response.json({ choices: [{ message: { content: "译文" } }] }));
+  assert.deepEqual(statuses, [true]);
+});
+
+test("rejects provider failure reasons in SSE and JSON even when there is translated text", async () => {
+  const failures = [
+    ...["length", "content_filter", "refusal"].map((finish_reason) => ({
+      provider: "openai-compatible" as const,
+      data: { choices: [{ finish_reason, message: { content: "部分译文" }, delta: { content: "部分译文" } }] },
+    })),
+    ...["max_tokens", "refusal"].map((stop_reason) => ({
+      provider: "anthropic" as const,
+      data: { type: "message_delta", delta: { stop_reason }, stop_reason, content: [{ text: "部分译文" }] },
+    })),
+    ...["MAX_TOKENS", "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+      "MALFORMED_FUNCTION_CALL", "OTHER", "NEW_REASON"].map((finishReason) => ({
+      provider: "gemini" as const,
+      data: { candidates: [{ finishReason, content: { parts: [{ text: "部分译文" }] } }] },
+    })),
+  ];
+  for (const { provider, data } of failures) {
+    const input = { ...options, provider, onCompleteStatus: () => assert.fail("accepted unsuccessful terminal") };
+    for (const response of [Response.json(data), sse([`data: ${JSON.stringify(data)}`, "", "data: [DONE]", ""])]) {
+      await assert.rejects(collect(input, async () => response), { code: "upstream_error", retryable: false });
+    }
+  }
+});
+
+test("uses separate thinking parameters for Gemini Flash families and leaves other models alone", async () => {
+  const models = [
+    ["models/gemini-2.5-flash", { thinkingBudget: 0 }],
+    ["gemini-3.5-flash-lite", { thinkingLevel: "MINIMAL" }],
+    ["gemini-3-flash", { thinkingLevel: "MINIMAL" }],
+    ["gemini-3.5-pro", undefined],
+    ["gemini-2.5-pro", undefined],
+    ["gemini-2.0-flash", undefined],
+    ["gemini-1.5-flash", undefined],
+    ["custom-model", undefined],
+  ] as const;
+  for (const [model, thinkingConfig] of models) {
+    await collect({ ...options, provider: "gemini", model }, async (_request, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.generationConfig, thinkingConfig ? { thinkingConfig } : undefined, model);
+      return Response.json({ candidates: [{ content: { parts: [{ text: "译文" }] } }] });
+    });
+  }
+});
+
+test("uses a higher Anthropic output budget for modern models", async () => {
+  const cases = [
+    ["claude-haiku-5-5", 8192], ["claude-3-5-haiku-latest", 8192],
+    ["claude-3-haiku-20240307", 4096], ["claude-3-sonnet", 4096], ["claude-3-opus-20240229", 4096],
+  ] as const;
+  for (const [model, maxTokens] of cases) {
+    await collect({ ...options, provider: "anthropic", model }, async (_request, init) => {
+      assert.equal(JSON.parse(String(init?.body)).max_tokens, maxTokens);
+      return Response.json({ content: [{ text: "译文" }] });
+    });
+  }
+});
+
+test("parses and clamps Retry-After on rate limits and service outages", async () => {
+  const cases = [
+    [429, "2", 2000], [503, "50", 15000], [503, "-2", 0],
+    [429, new Date(Date.now() + 60_000).toUTCString(), 15000],
+    [503, new Date(Date.now() - 60_000).toUTCString(), 0],
+    [503, "invalid", undefined], [500, "2", undefined],
+  ] as const;
+  for (const [status, header, retryAfterMs] of cases) {
+    await assert.rejects(collect(options, async () => new Response(null, {
+      status, headers: { "retry-after": header },
+    })), (error) => {
+      assert.ok(error instanceof TranslationError);
+      assert.equal(error.retryAfterMs, retryAfterMs);
+      return true;
+    });
+  }
 });
 
 test("maps provider errors with status and retryability while discarding sensitive error bodies", async () => {

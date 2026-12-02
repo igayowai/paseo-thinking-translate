@@ -34,6 +34,7 @@ import {
   defaultBaseUrlForProvider,
   defaultModelForProvider,
   isEnvVarApprovedForDestination,
+  isValidEndpointUrl,
   PROVIDER_PRESETS,
   TARGET_LANGUAGES,
   TARGET_LANGUAGE_NAMES,
@@ -48,16 +49,17 @@ import {
   type TranslationSettingsValues,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
-import { syncSettingsSnapshot } from "./settings-store.ts";
+import { useClientRuntime, useRuntimeVividCompatStatus } from "./runtime-context.tsx";
 import {
+  areProviderDraftsEqual,
+  buildProviderDraft,
   computeCacheHitRate,
   formatBytes,
-  isEndpointKeyless,
   resolveApiKeyEnvVarForEndpointChange,
+  resolveCredentialKeyRequired,
   resolveEffectiveStreamStyle,
+  type ProviderDraft,
 } from "./translation-plan.ts";
-import { clearClientTranslationCache } from "./use-thinking-translation.ts";
-import { useVividCompatStatus } from "./vivid-compat.ts";
 
 type TranslationSchema = typeof translationSettings.schema;
 type ReadySettings = Extract<SettingsState<TranslationSchema>, { status: "ready" }>;
@@ -68,27 +70,7 @@ type NullableTestResult = TranslationTestConnectionOutput | null;
 type NullableInputHandle = SettingsInputHandle | null;
 type NullableString = string | null;
 
-interface ProviderDraft {
-  readonly provider: ProviderKind;
-  readonly baseUrl: string;
-  readonly model: string;
-  readonly apiKeyEnvVar: string;
-  readonly timeoutMsText: string;
-  readonly customPrompt: string;
-}
-
 const DEBOUNCE_PRESETS = ["300", "500", "700", "1000", "1500", "2000"] as const;
-
-function buildProviderDraft(values: TranslationSettingsValues): ProviderDraft {
-  return {
-    provider: values.provider,
-    baseUrl: values.baseUrl,
-    model: values.model,
-    apiKeyEnvVar: values.apiKeyEnvVar,
-    timeoutMsText: String(values.timeoutMs),
-    customPrompt: values.customPrompt,
-  };
-}
 
 function parseTimeoutMs(raw: string): number | null {
   const trimmed = raw.trim();
@@ -109,7 +91,8 @@ function ReadySettingsContent({
 }) {
   const { t } = useTranslation(messages);
   const toast = useToast();
-  const vividStatus = useVividCompatStatus();
+  const runtime = useClientRuntime();
+  const vividStatus = useRuntimeVividCompatStatus();
 
   const fetchCredentialStatus = useRpc(credentialStatusRpc);
   const saveCredential = useRpc(credentialSetRpc);
@@ -118,15 +101,19 @@ function ReadySettingsContent({
   const fetchCacheStats = useRpc(cacheStatsRpc);
   const clearCache = useRpc(cacheClearRpc);
 
-  // Sync saved settings back into our shared client store immediately
+  // Sync saved settings back into this host's isolated client store immediately
   useEffect(() => {
-    syncSettingsSnapshot(settings.values, settings.revision);
-  }, [settings.values, settings.revision]);
+    runtime.settingsStore.syncSettingsSnapshot(settings.values, settings.revision);
+  }, [runtime.settingsStore, settings.values, settings.revision]);
 
-  // Provider draft state with revision tracking
+  // Provider draft state with baseline tracking so external updates sync cleanly without
+  // false dirty detection, while in-progress user edits are preserved across revisions.
   const [draft, setDraft] = useState<ProviderDraft>(() => buildProviderDraft(settings.values));
-  const [draftRevision, setDraftRevision] = useState(settings.revision);
-  const ownImmediateSavePendingRef = useRef(false);
+  const [baselineDraft, setBaselineDraft] = useState<ProviderDraft>(() =>
+    buildProviderDraft(settings.values),
+  );
+  const syncedRevisionRef = useRef(settings.revision);
+  const [baseUrlError, setBaseUrlError] = useState<NullableString>(null);
   const [timeoutError, setTimeoutError] = useState<NullableString>(null);
 
   const baseUrlRef = useRef<NullableInputHandle>(null);
@@ -137,13 +124,16 @@ function ReadySettingsContent({
   const apiKeyInputRef = useRef<NullableInputHandle>(null);
 
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const apiKeyDraftDestinationRef = useRef<NullableString>(null);
   const [apiKeyError, setApiKeyError] = useState<NullableString>(null);
   const [credStatus, setCredStatus] = useState<NullableCredentialStatus>(null);
   const [credBusy, setCredBusy] = useState(false);
   const credRequestIdRef = useRef(0);
+  const credActionSeqRef = useRef(0);
 
   const [testResult, setTestResult] = useState<NullableTestResult>(null);
   const [testing, setTesting] = useState(false);
+  const testSeqRef = useRef(0);
 
   const [cacheStats, setCacheStats] = useState<NullableCacheStats>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
@@ -154,6 +144,10 @@ function ReadySettingsContent({
     () => canonicalCredentialDestination(draft.provider, effectiveDraftBaseUrl),
     [draft.provider, effectiveDraftBaseUrl],
   );
+  const draftDestinationRef = useRef<NullableString>(draftDestination);
+  draftDestinationRef.current = draftDestination;
+  const prevDestinationRef = useRef<NullableString>(draftDestination);
+
   const savedEffectiveBaseUrl =
     settings.values.baseUrl.trim() || defaultBaseUrlForProvider(settings.values.provider);
   const savedDestination = useMemo(
@@ -162,17 +156,10 @@ function ReadySettingsContent({
   );
   const isUnsavedDestination = draftDestination !== savedDestination;
 
-  const isDraftDirty = useMemo(() => {
-    const base = buildProviderDraft(settings.values);
-    return (
-      draft.provider !== base.provider ||
-      draft.baseUrl.trim() !== base.baseUrl.trim() ||
-      draft.model.trim() !== base.model.trim() ||
-      draft.apiKeyEnvVar.trim() !== base.apiKeyEnvVar.trim() ||
-      draft.timeoutMsText.trim() !== base.timeoutMsText.trim() ||
-      draft.customPrompt !== base.customPrompt
-    );
-  }, [draft, settings.values]);
+  const isDraftDirty = useMemo(
+    () => !areProviderDraftsEqual(draft, baselineDraft),
+    [draft, baselineDraft],
+  );
 
   const needsEnvApprovalSave = useMemo(() => {
     const envVar = draft.apiKeyEnvVar.trim();
@@ -184,6 +171,7 @@ function ReadySettingsContent({
       baseUrl: effectiveDraftBaseUrl,
       apiKeyEnvVar: envVar,
       approvedDestination: settings.values.apiKeyEnvVarDestination,
+      approvedEnvVarName: settings.values.apiKeyEnvVarApprovedName,
     });
   }, [
     draft.apiKeyEnvVar,
@@ -191,6 +179,7 @@ function ReadySettingsContent({
     draftDestination,
     effectiveDraftBaseUrl,
     settings.values.apiKeyEnvVarDestination,
+    settings.values.apiKeyEnvVarApprovedName,
   ]);
 
   const replaceDraftInputs = useCallback((next: ProviderDraft) => {
@@ -201,22 +190,35 @@ function ReadySettingsContent({
     customPromptRef.current?.replaceText(next.customPrompt);
   }, []);
 
-  // Keep clean draft in sync when external revision updates, and advance draftRevision
-  // after this screen's own immediate toggles so dirty provider drafts don't false-conflict.
+  // Strictly bind unsaved API key drafts and in-flight credential/test actions to draftDestination.
   useEffect(() => {
-    if (settings.revision === draftRevision) return;
-    if (ownImmediateSavePendingRef.current) {
-      ownImmediateSavePendingRef.current = false;
-      setDraftRevision(settings.revision);
-      return;
-    }
+    if (prevDestinationRef.current === draftDestination) return;
+    prevDestinationRef.current = draftDestination;
+    credActionSeqRef.current += 1;
+    testSeqRef.current += 1;
+    setApiKeyDraft("");
+    apiKeyDraftDestinationRef.current = null;
+    apiKeyInputRef.current?.replaceText("");
+    setApiKeyError(null);
+    setTestResult(null);
+    setCredBusy(false);
+    setTesting(false);
+  }, [draftDestination]);
+
+  // Keep clean drafts synchronized when external settings revisions arrive without
+  // clobbering unsaved provider edits.
+  useEffect(() => {
+    if (settings.revision === syncedRevisionRef.current) return;
+    syncedRevisionRef.current = settings.revision;
     if (!isDraftDirty) {
       const next = buildProviderDraft(settings.values);
-      setDraft(next);
-      setDraftRevision(settings.revision);
-      replaceDraftInputs(next);
+      setBaselineDraft(next);
+      if (!areProviderDraftsEqual(draft, next)) {
+        setDraft(next);
+        replaceDraftInputs(next);
+      }
     }
-  }, [isDraftDirty, settings.revision, settings.values, draftRevision, replaceDraftInputs]);
+  }, [isDraftDirty, draft, settings.revision, settings.values, replaceDraftInputs]);
 
   const saveImmediate = useCallback(
     async (patch: Partial<TranslationSettingsValues>) => {
@@ -224,13 +226,13 @@ function ReadySettingsContent({
         ...settings.values,
         ...patch,
       };
-      ownImmediateSavePendingRef.current = true;
       const ok = await settings.save(nextValues, settings.revision);
       if (!ok) {
-        ownImmediateSavePendingRef.current = false;
-        if (settings.saveError) {
-          toast.error(t("settings.saveFailedToast", { error: settings.saveError }));
-        }
+        toast.error(
+          t("settings.saveFailedToast", {
+            error: settings.saveError ?? t("settings.saveFailedFallback"),
+          }),
+        );
       }
     },
     [settings, toast, t],
@@ -244,17 +246,24 @@ function ReadySettingsContent({
     }) => {
       const requestId = credRequestIdRef.current + 1;
       credRequestIdRef.current = requestId;
+      const requestDestination = canonicalCredentialDestination(input.provider, input.baseUrl);
       try {
         const result = await fetchCredentialStatus({
           provider: input.provider,
           baseUrl: input.baseUrl,
           apiKeyEnvVar: input.apiKeyEnvVar.trim(),
         });
-        if (credRequestIdRef.current === requestId) {
+        if (
+          credRequestIdRef.current === requestId &&
+          draftDestinationRef.current === requestDestination
+        ) {
           setCredStatus(result);
         }
       } catch {
-        if (credRequestIdRef.current === requestId) {
+        if (
+          credRequestIdRef.current === requestId &&
+          draftDestinationRef.current === requestDestination
+        ) {
           setCredStatus(null);
         }
       }
@@ -302,6 +311,7 @@ function ReadySettingsContent({
         apiKeyEnvVar: preset.apiKeyEnvVar,
       };
       setDraft(next);
+      setBaseUrlError(null);
       setTestResult(null);
       baseUrlRef.current?.replaceText(preset.baseUrl);
       modelRef.current?.replaceText(preset.model);
@@ -343,6 +353,7 @@ function ReadySettingsContent({
       if (nextEnvVar !== draft.apiKeyEnvVar) {
         apiKeyEnvVarRef.current?.replaceText(nextEnvVar);
       }
+      setBaseUrlError(null);
       setApiKeyError(null);
       setTestResult(null);
     },
@@ -365,6 +376,7 @@ function ReadySettingsContent({
         baseUrl,
         apiKeyEnvVar: nextEnvVar,
       }));
+      setBaseUrlError(null);
       setApiKeyError(null);
       setTestResult(null);
     },
@@ -378,38 +390,66 @@ function ReadySettingsContent({
       return;
     }
     setTimeoutError(null);
+
     const nextBaseUrl = draft.baseUrl.trim() || defaultBaseUrlForProvider(draft.provider);
+    if (draft.provider !== "google-free" && !isValidEndpointUrl(nextBaseUrl)) {
+      setBaseUrlError(t("settings.provider.baseUrlInvalid"));
+      return;
+    }
+    setBaseUrlError(null);
+
     const nextEnvVar = draft.apiKeyEnvVar.trim();
     const nextDestination = canonicalCredentialDestination(draft.provider, nextBaseUrl);
+    const nextModel = draft.model.trim() || defaultModelForProvider(draft.provider);
+
     const nextValues: TranslationSettingsValues = {
       ...settings.values,
       provider: draft.provider,
       baseUrl: nextBaseUrl,
-      model: draft.model.trim() || defaultModelForProvider(draft.provider),
+      model: nextModel,
       apiKeyEnvVar: nextEnvVar,
       apiKeyEnvVarDestination: nextEnvVar && nextDestination ? nextDestination : "",
+      apiKeyEnvVarApprovedName: nextEnvVar && nextDestination ? nextEnvVar : "",
       timeoutMs: parsedTimeout,
       customPrompt: draft.customPrompt,
     };
-    const ok = await settings.save(nextValues, draftRevision);
+
+    const ok = await settings.save(nextValues, settings.revision);
     if (ok) {
+      const savedDraft = buildProviderDraft(nextValues);
+      setDraft(savedDraft);
+      setBaselineDraft(savedDraft);
       toast.show(t("settings.savedToast"), { variant: "success" });
       void loadCredentialStatus({
         provider: draft.provider,
         baseUrl: nextBaseUrl,
         apiKeyEnvVar: nextEnvVar,
       });
-    } else if (settings.saveError) {
-      toast.error(t("settings.saveFailedToast", { error: settings.saveError }));
+    } else {
+      toast.error(
+        t("settings.saveFailedToast", {
+          error: settings.saveError ?? t("settings.saveFailedFallback"),
+        }),
+      );
     }
-  }, [draft, draftRevision, settings, toast, t, loadCredentialStatus]);
+  }, [draft, settings, toast, t, loadCredentialStatus]);
 
   const handleDiscardProviderConfig = useCallback(() => {
     const reset = buildProviderDraft(settings.values);
+    credActionSeqRef.current += 1;
+    testSeqRef.current += 1;
     setDraft(reset);
-    setDraftRevision(settings.revision);
+    setBaselineDraft(reset);
+    syncedRevisionRef.current = settings.revision;
+    setBaseUrlError(null);
     setTimeoutError(null);
+    setApiKeyDraft("");
+    apiKeyDraftDestinationRef.current = null;
+    apiKeyInputRef.current?.replaceText("");
     setApiKeyError(null);
+    setTestResult(null);
+    setCredBusy(false);
+    setTesting(false);
     replaceDraftInputs(reset);
     toast.show(t("settings.discardedToast"), { variant: "info" });
   }, [settings.values, settings.revision, replaceDraftInputs, toast, t]);
@@ -420,12 +460,22 @@ function ReadySettingsContent({
       return;
     }
     const trimmed = apiKeyDraft.trim();
-    if (!trimmed) {
+    if (!trimmed || apiKeyDraftDestinationRef.current !== draftDestination) {
+      if (apiKeyDraftDestinationRef.current !== draftDestination) {
+        setApiKeyDraft("");
+        apiKeyDraftDestinationRef.current = null;
+        apiKeyInputRef.current?.replaceText("");
+      }
       setApiKeyError(t("settings.provider.credentialEmptyError"));
       return;
     }
+
+    const requestDestination = draftDestination;
+    const seq = credActionSeqRef.current + 1;
+    credActionSeqRef.current = seq;
     setApiKeyError(null);
     setCredBusy(true);
+
     try {
       const updated = await saveCredential({
         apiKey: trimmed,
@@ -433,16 +483,25 @@ function ReadySettingsContent({
         baseUrl: effectiveDraftBaseUrl,
         apiKeyEnvVar: draft.apiKeyEnvVar.trim(),
       });
+      if (draftDestinationRef.current !== requestDestination || credActionSeqRef.current !== seq) {
+        return;
+      }
       setCredStatus(updated);
       setApiKeyDraft("");
+      apiKeyDraftDestinationRef.current = null;
       apiKeyInputRef.current?.replaceText("");
       toast.show(t("settings.provider.credentialSavedToast"), { variant: "success" });
     } catch (err) {
+      if (draftDestinationRef.current !== requestDestination || credActionSeqRef.current !== seq) {
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       setApiKeyError(message);
       toast.error(message);
     } finally {
-      setCredBusy(false);
+      if (credActionSeqRef.current === seq) {
+        setCredBusy(false);
+      }
     }
   }, [
     apiKeyDraft,
@@ -456,21 +515,41 @@ function ReadySettingsContent({
   ]);
 
   const handleClearApiKey = useCallback(async () => {
+    const requestDestination = draftDestination;
+    const seq = credActionSeqRef.current + 1;
+    credActionSeqRef.current = seq;
     setCredBusy(true);
+
     try {
       const updated = await clearCredential({
         provider: draft.provider,
         baseUrl: effectiveDraftBaseUrl,
         apiKeyEnvVar: draft.apiKeyEnvVar.trim(),
       });
+      if (draftDestinationRef.current !== requestDestination || credActionSeqRef.current !== seq) {
+        return;
+      }
       setCredStatus(updated);
       toast.show(t("settings.provider.credentialClearedToast"), { variant: "info" });
     } catch (err) {
+      if (draftDestinationRef.current !== requestDestination || credActionSeqRef.current !== seq) {
+        return;
+      }
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setCredBusy(false);
+      if (credActionSeqRef.current === seq) {
+        setCredBusy(false);
+      }
     }
-  }, [clearCredential, draft.provider, effectiveDraftBaseUrl, draft.apiKeyEnvVar, toast, t]);
+  }, [
+    clearCredential,
+    draft.provider,
+    draftDestination,
+    effectiveDraftBaseUrl,
+    draft.apiKeyEnvVar,
+    toast,
+    t,
+  ]);
 
   const handleTestConnection = useCallback(async () => {
     const parsedTimeout = parseTimeoutMs(draft.timeoutMsText);
@@ -479,9 +558,18 @@ function ReadySettingsContent({
       return;
     }
     setTimeoutError(null);
+
+    const requestDestination = draftDestination;
+    const seq = testSeqRef.current + 1;
+    testSeqRef.current = seq;
     setTesting(true);
     setTestResult(null);
-    const trimmedApiKey = apiKeyDraft.trim();
+    const rawTrimmedApiKey = apiKeyDraft.trim();
+    const trimmedApiKey =
+      rawTrimmedApiKey && apiKeyDraftDestinationRef.current === draftDestination
+        ? rawTrimmedApiKey
+        : "";
+
     try {
       const result = await testConnection({
         provider: draft.provider,
@@ -492,8 +580,14 @@ function ReadySettingsContent({
         targetLanguage: settings.values.targetLanguage,
         timeoutMs: Math.min(60000, Math.max(1000, parsedTimeout)),
       });
+      if (draftDestinationRef.current !== requestDestination || testSeqRef.current !== seq) {
+        return;
+      }
       setTestResult(result);
     } catch (err) {
+      if (draftDestinationRef.current !== requestDestination || testSeqRef.current !== seq) {
+        return;
+      }
       setTestResult({
         ok: false,
         provider: draft.provider,
@@ -503,10 +597,13 @@ function ReadySettingsContent({
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setTesting(false);
+      if (testSeqRef.current === seq) {
+        setTesting(false);
+      }
     }
   }, [
     draft,
+    draftDestination,
     apiKeyDraft,
     effectiveDraftBaseUrl,
     settings.values.targetLanguage,
@@ -518,7 +615,7 @@ function ReadySettingsContent({
     setCacheBusy(true);
     try {
       const stats = await clearCache({});
-      clearClientTranslationCache();
+      runtime.settingsStore.clientSegmentCache.clear();
       setCacheStats(stats);
       toast.show(t("settings.cache.clearedToast"), { variant: "success" });
     } catch (err) {
@@ -526,7 +623,7 @@ function ReadySettingsContent({
     } finally {
       setCacheBusy(false);
     }
-  }, [clearCache, toast, t]);
+  }, [clearCache, runtime.settingsStore.clientSegmentCache, toast, t]);
 
   const modeOptions = useMemo(
     () =>
@@ -614,7 +711,20 @@ function ReadySettingsContent({
   );
 
   const credentialSummary = useMemo(() => {
-    if (isEndpointKeyless(draft.provider, effectiveDraftBaseUrl)) {
+    if (draft.provider !== "google-free" && !draftDestination) {
+      return {
+        text: t("settings.provider.credentialDestinationInvalid"),
+        tone: "warning" as const,
+      };
+    }
+
+    const keyRequired = resolveCredentialKeyRequired({
+      provider: draft.provider,
+      baseUrl: effectiveDraftBaseUrl,
+      keyRequiredFromServer: credStatus?.keyRequired,
+    });
+
+    if (!keyRequired) {
       if (credStatus?.hasStoredKey && credStatus.maskedHint) {
         return {
           text: t("settings.provider.credentialStored", { hint: credStatus.maskedHint }),
@@ -626,12 +736,7 @@ function ReadySettingsContent({
         tone: "muted" as const,
       };
     }
-    if (!draftDestination) {
-      return {
-        text: t("settings.provider.credentialDestinationInvalid"),
-        tone: "warning" as const,
-      };
-    }
+
     if (!credStatus) {
       return {
         text: t("settings.provider.credentialLoading"),
@@ -925,6 +1030,7 @@ function ReadySettingsContent({
             placeholder={t("settings.provider.baseUrlPlaceholder")}
             initialValue={draft.baseUrl}
             disabled={settings.saving}
+            error={baseUrlError}
             onChangeText={handleBaseUrlChange}
           />
 
@@ -1027,6 +1133,7 @@ function ReadySettingsContent({
             onChangeText={(value) => {
               setApiKeyError(null);
               setApiKeyDraft(value);
+              apiKeyDraftDestinationRef.current = value.trim() ? draftDestinationRef.current : null;
             }}
           />
 

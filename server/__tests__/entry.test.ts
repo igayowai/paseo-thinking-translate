@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import {
@@ -67,6 +68,7 @@ test("the plugin registers all eleven contracts and uses a settings update that 
     return Response.json({ choices: [{ message: { content: "译文" } }] });
   });
   assert.equal(CredentialStatusSchema.parse(await call("credential.status", {})).effectiveSource, "none");
+  assert.equal(CredentialStatusSchema.parse(await call("credential.status", {})).keyRequired, false);
   const configured = CredentialStatusSchema.parse(await call("credential.set", { apiKey: "fixture-key-1234" }));
   assert.equal(configured.effectiveSource, "stored");
   assert.equal(configured.maskedHint, "••••1234");
@@ -124,4 +126,75 @@ test("the plugin registers all eleven contracts and uses a settings update that 
   await cleanup();
   cleanup = undefined;
   assert.equal(unsubscribed, true);
+});
+
+test("ordinary translation is gated during settings loading and failure until a ready update", { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "thinking-translate-entry-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = root;
+  let rejectRead!: (error: Error) => void;
+  let update!: (state: SettingsState) => void;
+  const handlers = new Map<string, Handler>();
+  const cleanup = contribute({
+    registerSettings() {
+      return {
+        read: () => new Promise<SettingsState>((_resolve, reject) => { rejectRead = reject; }),
+        subscribe(callback: (state: SettingsState) => void) {
+          update = callback;
+          return () => undefined;
+        },
+      };
+    },
+    handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
+  } as unknown as PluginServerContext);
+  t.after(async () => {
+    try {
+      await cleanup();
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (request: URL) => {
+    requests.push(String(request));
+    return Response.json({ choices: [{ message: { content: "译文" } }] });
+  });
+
+  const text = "I will inspect the configuration.";
+  const call = (name: string, input: unknown, context?: unknown) => handlers.get(name)!(input, context);
+  const translate = async () => translationTranslateOutputSchema.parse(await call("translation.translate", { text }));
+  const assertDisabled = async () => assert.deepEqual(await translate(), {
+    ok: false, code: "disabled", message: "Thinking translation is disabled.", retryable: false, statusCode: undefined,
+  });
+  await assertDisabled();
+  const values = { ...DEFAULT_TRANSLATION_SETTINGS, baseUrl: "https://[::1]:4321/v1", apiKeyEnvVar: "" };
+  assert.equal(CredentialStatusSchema.parse(await call("credential.status", { baseUrl: values.baseUrl })).keyRequired, false);
+  assert.equal(CacheStatsSchema.parse(await call("cache.stats", {})).misses, 0);
+  assert.equal(VividCompatStatusSchema.parse(await call("compat.status", {})).vividInstalled, false);
+  assert.equal(translationTestConnectionOutputSchema.parse(await call("translation.test_connection", { baseUrl: values.baseUrl })).ok, true);
+  assert.equal(requests.length, 1);
+
+  rejectRead(new Error("fixture settings unavailable"));
+  await nextTurn();
+  await assertDisabled();
+  const events: unknown[] = [];
+  await call("translation.stream", { text }, {
+    signal: new AbortController().signal,
+    async push(event: unknown) { events.push(translationStreamEventSchema.parse(event)); },
+  });
+  assert.deepEqual(events, [{
+    type: "error", code: "disabled", message: "Thinking translation is disabled.", retryable: false, statusCode: undefined,
+  }]);
+  assert.equal(requests.length, 1);
+
+  update({ status: "ready", revision: "1", values });
+  const result = await translate();
+  assert.ok(result.ok && result.complete && result.configFingerprint);
+  update({ status: "invalid", revision: "2", error: "fixture invalid settings" });
+  await assertDisabled();
+  update({ status: "ready", revision: "3", values: { ...values, enabled: false } });
+  await assertDisabled();
+  assert.deepEqual(requests, Array(2).fill("https://[::1]:4321/v1/chat/completions"));
 });

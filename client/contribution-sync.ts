@@ -1,5 +1,10 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
-import type { ReasoningBodySlotRegistry } from "./reasoning-slot.ts";
+import {
+  canUseSlotForInstance,
+  countLocalUnscopedSlotInstances,
+  subscribeLocalSlotInstances,
+  type ReasoningBodySlotRegistry,
+} from "./reasoning-slot.ts";
 
 export interface DynamicContributionSettings {
   readonly enabled: boolean;
@@ -9,7 +14,14 @@ export interface DynamicContributionSettings {
 
 export interface ContributionSyncOptions {
   readonly getValues: () => DynamicContributionSettings;
-  readonly slotRegistry: Pick<ReasoningBodySlotRegistry, "hasActiveHost" | "subscribe">;
+  readonly isLoaded?: () => boolean;
+  readonly slotRegistry: Pick<
+    ReasoningBodySlotRegistry,
+    "hasActiveHost" | "subscribe" | "canUseSlotForInstance"
+  >;
+  readonly providerId?: string;
+  readonly hostId?: string;
+  readonly instanceId?: string;
   readonly registerSlotProvider: () => PluginCleanup;
   readonly registerTransformer: () => PluginCleanup;
   readonly registerComposerItem: () => PluginCleanup;
@@ -26,15 +38,19 @@ export interface ContributionSyncController {
  * Coordinates dynamic plugin contributions (slot provider, standalone timeline
  * transformer, and composer toggle) with dual reentrancy protection:
  * 1. Reentrancy guard + dirty-flag convergence loop (`syncing` / `resyncNeeded`).
- * 2. Filtered `slotRegistry` subscription that only re-syncs when `hasActiveHost()`
- *    actually changes, ignoring self-triggered provider register/unregister notices.
+ * 2. Filtered `slotRegistry` subscription that only re-syncs when effective slot
+ *    availability actually changes, ignoring self-triggered provider notices.
  */
 export function createContributionSyncController(
   options: ContributionSyncOptions,
 ): ContributionSyncController {
   const {
     getValues,
+    isLoaded = () => true,
     slotRegistry,
+    providerId,
+    hostId,
+    instanceId,
     registerSlotProvider,
     registerTransformer,
     registerComposerItem,
@@ -49,6 +65,20 @@ export function createContributionSyncController(
   let removeTransformer: PluginCleanup | null = null;
   let removeComposerItem: PluginCleanup | null = null;
   let prevRespectVividFold = getValues().respectVividFold;
+
+  const hasUnscopedMultiHostConflict = (): boolean =>
+    Boolean(providerId && !hostId?.trim() && countLocalUnscopedSlotInstances(providerId) >= 2);
+
+  const isHostSlotAvailable = (): boolean => {
+    if (providerId) {
+      return canUseSlotForInstance(slotRegistry as ReasoningBodySlotRegistry, {
+        providerId,
+        hostId,
+        instanceId,
+      });
+    }
+    return slotRegistry.hasActiveHost(hostId);
+  };
 
   const cleanupRegistrations = () => {
     if (removeSlotProvider) {
@@ -79,18 +109,24 @@ export function createContributionSyncController(
     try {
       do {
         resyncNeeded = false;
-        const values = getValues();
+        if (!isLoaded()) {
+          cleanupRegistrations();
+          break;
+        }
 
-        if (values.enabled && !removeSlotProvider) {
+        const values = getValues();
+        const shouldRegisterSlotProvider = values.enabled && !hasUnscopedMultiHostConflict();
+
+        if (shouldRegisterSlotProvider && !removeSlotProvider) {
           removeSlotProvider = registerSlotProvider();
-        } else if (!values.enabled && removeSlotProvider) {
+        } else if (!shouldRegisterSlotProvider && removeSlotProvider) {
           const remover = removeSlotProvider;
           removeSlotProvider = null;
           void remover();
         }
         if (disposed) break;
 
-        const vividSlotActive = values.respectVividFold && slotRegistry.hasActiveHost();
+        const vividSlotActive = values.respectVividFold && isHostSlotAvailable();
         const shouldRegisterTransformer = values.enabled && !vividSlotActive;
 
         if (shouldRegisterTransformer && !removeTransformer) {
@@ -122,20 +158,29 @@ export function createContributionSyncController(
     }
   };
 
-  let lastHostActive = slotRegistry.hasActiveHost();
-  const unsubscribeSlot = slotRegistry.subscribe(() => {
-    const hostActive = slotRegistry.hasActiveHost();
-    if (hostActive === lastHostActive) {
+  let lastHostActive = isHostSlotAvailable();
+  let lastMultiHostConflict = hasUnscopedMultiHostConflict();
+  const handleSlotChange = () => {
+    const hostActive = isHostSlotAvailable();
+    const multiHostConflict = hasUnscopedMultiHostConflict();
+    if (hostActive === lastHostActive && multiHostConflict === lastMultiHostConflict) {
       return;
     }
     lastHostActive = hostActive;
+    lastMultiHostConflict = multiHostConflict;
     sync();
-  });
+  };
+
+  const unsubscribeSlot = slotRegistry.subscribe(handleSlotChange);
+  const unsubscribeLocalInstances = providerId
+    ? subscribeLocalSlotInstances(handleSlotChange)
+    : () => {};
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     unsubscribeSlot();
+    unsubscribeLocalInstances();
     cleanupRegistrations();
   };
 

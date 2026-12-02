@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { CredentialStatus } from "../shared/contracts.ts";
-import { canonicalCredentialDestination, ProviderKindSchema, type ProviderKind } from "../shared/settings.ts";
+import { canonicalCredentialDestination, isLocalEndpointUrl, ProviderKindSchema, type ProviderKind } from "../shared/settings.ts";
 import { hasErrorCode, pluginDataDirectory } from "./storage.ts";
 
 const REDACTED = "[REDACTED]";
@@ -21,6 +21,14 @@ export interface SecretsFileV2 {
   version: 2;
   destinations: Record<string, StoredDestinationSecret>;
 }
+
+type ReadSecretsResult =
+  | { status: "ok"; data: { version: 2; destinations: Record<string, unknown> } }
+  | { status: "missing" }
+  | { status: "corrupt" }
+  | { status: "unsupported_version" };
+
+const INVALID_SECRETS_FILE = "Stored credentials file is corrupted or uses an unsupported format.";
 
 export function redactSecrets(text: string, secrets: readonly (string | null | undefined)[] = []): string {
   let result = text
@@ -73,26 +81,19 @@ function isStoredSecret(value: unknown): value is StoredDestinationSecret {
   );
 }
 
-function parseSecrets(value: unknown): SecretsFileV2 | null {
+function parseSecrets(value: unknown): ReadSecretsResult {
   const record = asRecord(value);
-  const source = record?.destinations;
-  const destinationRecord = asRecord(source);
-  if (record?.version !== 2 || !destinationRecord) return null;
-  const destinations: Record<string, StoredDestinationSecret> = {};
-  for (const [destination, entry] of Object.entries(destinationRecord)) {
-    if (
-      destination && isStoredSecret(entry) && entry.provider !== "google-free" &&
-      canonicalCredentialDestination(entry.provider, entry.baseUrl) === destination
-    ) {
-      destinations[destination] = entry;
-    }
-  }
-  return { version: 2, destinations };
+  if (record && typeof record.version === "number" && record.version !== 2) return { status: "unsupported_version" };
+  const destinations = asRecord(record?.destinations);
+  if (record?.version !== 2 || !destinations) return { status: "corrupt" };
+  return { status: "ok", data: { version: 2, destinations } };
 }
 
 export class CredentialStore {
   readonly #directory: string;
   readonly #file: string;
+  #revision = 0;
+  #snapshot: { ino: number; mtimeMs: number; size: number; result: ReadSecretsResult } | undefined;
 
   constructor(dataDir = pluginDataDirectory()) {
     this.#directory = dataDir;
@@ -101,23 +102,37 @@ export class CredentialStore {
 
   #secureDirectory(create: boolean): void {
     if (create) mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
-    if (!lstatSync(this.#directory).isDirectory()) throw new Error("Invalid credential directory.");
-    chmodSync(this.#directory, 0o700);
+    const stat = lstatSync(this.#directory);
+    if (!stat.isDirectory()) throw new Error("Invalid credential directory.");
+    if ((stat.mode & 0o777) !== 0o700) chmodSync(this.#directory, 0o700);
   }
 
-  #readSecrets(): SecretsFileV2 | null {
+  #readSecrets(): ReadSecretsResult {
     try {
       this.#secureDirectory(false);
       const file = openSync(this.#file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        if (!fstatSync(file).isFile()) throw new Error("Invalid credential file.");
-        fchmodSync(file, 0o600);
-        return parseSecrets(JSON.parse(readFileSync(file, "utf8")));
+        const stat = fstatSync(file);
+        if (!stat.isFile()) throw new Error("Invalid credential file.");
+        if ((stat.mode & 0o777) !== 0o600) fchmodSync(file, 0o600);
+        const { ino, mtimeMs, size } = stat;
+        const cached = this.#snapshot;
+        if (cached?.ino === ino && cached.mtimeMs === mtimeMs && cached.size === size) return cached.result;
+        let result: ReadSecretsResult;
+        try {
+          result = parseSecrets(JSON.parse(readFileSync(file, "utf8")));
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          result = { status: "corrupt" };
+        }
+        this.#snapshot = { ino, mtimeMs, size, result };
+        return result;
       } finally {
         closeSync(file);
       }
     } catch (error) {
-      if (hasErrorCode(error, "ENOENT") || error instanceof SyntaxError) return null;
+      this.#snapshot = undefined;
+      if (hasErrorCode(error, "ENOENT")) return { status: "missing" };
       throw new Error("Unable to read the stored API keys.");
     }
   }
@@ -125,8 +140,39 @@ export class CredentialStore {
   getStoredKey(destination: string | null): string | null {
     const key = destination?.trim();
     if (!key) return null;
-    const stored = this.#readSecrets()?.destinations[key];
-    return stored?.apiKey.trim() || null;
+    const current = this.#readSecrets();
+    if (current.status !== "ok") return null;
+    const stored = current.data.destinations[key];
+    return isStoredSecret(stored) && stored.provider !== "google-free" &&
+      canonicalCredentialDestination(stored.provider, stored.baseUrl) === key
+      ? stored.apiKey.trim()
+      : null;
+  }
+
+  getRevision(): number {
+    return this.#revision;
+  }
+
+  #writeDestinations(destinations: Record<string, unknown>, errorMessage: string): void {
+    const temporary = join(this.#directory, `.secrets-${randomUUID()}.tmp`);
+    try {
+      if (Object.keys(destinations).length === 0) {
+        rmSync(this.#file, { force: true });
+      } else {
+        this.#secureDirectory(true);
+        writeFileSync(temporary, JSON.stringify({ version: 2, destinations }), { mode: 0o600, flag: "wx" });
+        renameSync(temporary, this.#file);
+      }
+      this.#snapshot = undefined;
+      this.#revision += 1;
+    } catch {
+      try {
+        rmSync(temporary, { force: true });
+      } catch {
+        // The temporary file was created with private permissions.
+      }
+      throw new Error(errorMessage);
+    }
   }
 
   setStoredKey(destination: string, meta: { provider: ProviderKind; baseUrl: string }, value: string): void {
@@ -136,51 +182,29 @@ export class CredentialStore {
       throw new Error("A valid credential destination is required.");
     }
     if (!apiKey || /[\r\n\0]/.test(apiKey)) throw new Error("Invalid API key.");
-    const temporary = join(this.#directory, `.secrets-${randomUUID()}.tmp`);
-    try {
-      this.#secureDirectory(true);
-      const current = this.#readSecrets() ?? { version: 2 as const, destinations: {} };
-      current.destinations[key] = {
+    const current = this.#readSecrets();
+    if (current.status === "corrupt" || current.status === "unsupported_version") throw new Error(INVALID_SECRETS_FILE);
+    const destinations = {
+      ...(current.status === "ok" ? current.data.destinations : undefined),
+      [key]: {
         apiKey,
         provider: meta.provider,
         baseUrl: meta.baseUrl,
         updatedAt: new Date().toISOString(),
-      };
-      writeFileSync(temporary, JSON.stringify(current), { mode: 0o600, flag: "wx" });
-      renameSync(temporary, this.#file);
-    } catch {
-      try {
-        rmSync(temporary, { force: true });
-      } catch {
-        // The temporary file was created with private permissions.
-      }
-      throw new Error("Unable to save the API key.");
-    }
+      },
+    };
+    this.#writeDestinations(destinations, "Unable to save the API key.");
   }
 
   clearStoredKey(destination: string | null): void {
     const key = destination?.trim();
     if (!key) return;
-    try {
-      const current = this.#readSecrets();
-      if (!current || !(key in current.destinations)) return;
-      delete current.destinations[key];
-      if (Object.keys(current.destinations).length === 0) {
-        rmSync(this.#file, { force: true });
-        return;
-      }
-      const temporary = join(this.#directory, `.secrets-${randomUUID()}.tmp`);
-      try {
-        writeFileSync(temporary, JSON.stringify(current), { mode: 0o600, flag: "wx" });
-        renameSync(temporary, this.#file);
-      } catch {
-        rmSync(temporary, { force: true });
-        throw new Error("Unable to remove the stored API key.");
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message === "Unable to remove the stored API key.") throw error;
-      if (!hasErrorCode(error, "ENOENT")) throw new Error("Unable to remove the stored API key.");
-    }
+    const current = this.#readSecrets();
+    if (current.status === "corrupt" || current.status === "unsupported_version") throw new Error(INVALID_SECRETS_FILE);
+    if (current.status === "missing" || !Object.hasOwn(current.data.destinations, key)) return;
+    const destinations = { ...current.data.destinations };
+    delete destinations[key];
+    this.#writeDestinations(destinations, "Unable to remove the stored API key.");
   }
 
   resolveApiKey(input: { destination: string | null; apiKeyEnvVar: string; allowEnv: boolean }): string | null {
@@ -195,6 +219,8 @@ export class CredentialStore {
     apiKeyEnvVar: string;
     allowEnv: boolean;
     allowEnvProbe?: boolean;
+    provider?: ProviderKind;
+    baseUrl?: string;
   }): CredentialStatus {
     const destination = input.destination?.trim() || null;
     const envVarName = input.apiKeyEnvVar.trim() || null;
@@ -210,6 +236,8 @@ export class CredentialStore {
       envVarPresent: fromEnv !== null,
       envVarApproved: input.allowEnv && Boolean(envVarName),
       effectiveSource: stored ? "stored" : input.allowEnv && fromEnv ? "env" : "none",
+      keyRequired: input.provider !== "google-free" &&
+        !(input.provider === "openai-compatible" && isLocalEndpointUrl(input.baseUrl ?? "")),
     };
   }
 }

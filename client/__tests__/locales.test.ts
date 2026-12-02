@@ -75,4 +75,15 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
     }
   });
+
+  it("includes Wave 2 manual remaining, URL validation, and save fallback keys", () => {
+    for (const requiredKey of [
+      "card.translateRemainingAction",
+      "settings.saveFailedFallback",
+      "settings.provider.baseUrlInvalid",
+    ]) {
+      assert.ok(en.has(requiredKey), `Missing key in en.json: ${requiredKey}`);
+      assert.ok(zhCN.has(requiredKey), `Missing key in zh-CN.json: ${requiredKey}`);
+    }
+  });
 });

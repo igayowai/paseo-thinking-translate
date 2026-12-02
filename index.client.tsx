@@ -1,5 +1,9 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type {
+  PluginClientContext,
+  PluginSurfaceProps,
+  PluginTimelineItemProps,
+} from "@getpaseo/plugin/client";
 import { z } from "zod";
 import { ComposerTranslationToggle } from "./client/composer-toggle.tsx";
 import {
@@ -8,23 +12,24 @@ import {
 } from "./client/contribution-sync.ts";
 import { EmbeddedThinkingBody } from "./client/embedded-thinking-body.tsx";
 import { messages } from "./client/messages.ts";
-import { getReasoningBodySlotRegistry } from "./client/reasoning-slot.ts";
-import { TranslationSettingsScreen } from "./client/settings-screen.tsx";
 import {
-  bindSettingsStore,
-  getSettingsStoreSnapshot,
-  patchTranslationSettings,
-  subscribeSettingsStore,
-} from "./client/settings-store.ts";
+  canUseSlotForInstance,
+  getReasoningBodySlotRegistry,
+  trackLocalSlotInstance,
+  type ReasoningBodySlotProps,
+} from "./client/reasoning-slot.ts";
+import { ClientRuntimeProvider, createClientRuntime } from "./client/runtime-context.tsx";
+import { TranslationSettingsScreen } from "./client/settings-screen.tsx";
 import { ThinkingCard } from "./client/thinking-card.tsx";
-import { bindVividCompat, shouldYieldToVividFold } from "./client/vivid-compat.ts";
 import {
   THINKING_TRANSLATE_KIND,
   THINKING_TRANSLATE_VERSION,
   thinkingTranslateItemSchema,
+  type ThinkingTranslateItemData,
 } from "./shared/contracts.ts";
 import { DISPLAY_MODES, type DisplayMode } from "./shared/settings.ts";
 
+const PROVIDER_ID = "paseo-thinking-translate" as const;
 const nudgeSchema = z.object({});
 const EmptyNudge = () => null;
 
@@ -57,41 +62,90 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const slotRegistry = getReasoningBodySlotRegistry();
-  const unbindStore = bindSettingsStore(client);
-  const unbindVividCompat = bindVividCompat(client, nudge);
+  const runtime = createClientRuntime(client, { onFoldKeysChanged: nudge });
+  const untrackLocalInstance = trackLocalSlotInstance(
+    PROVIDER_ID,
+    runtime.instanceId,
+    runtime.hostId,
+  );
+
+  // Bind each UI surface once per contribute(client) call so components strictly use
+  // this host's isolated runtime (RPC client, settings store, caches, and Vivid state).
+  const BoundThinkingCard = (props: PluginTimelineItemProps<ThinkingTranslateItemData>) => (
+    <ClientRuntimeProvider runtime={runtime}>
+      <ThinkingCard {...props} />
+    </ClientRuntimeProvider>
+  );
+
+  const BoundEmbeddedThinkingBody = (props: ReasoningBodySlotProps) => {
+    if (
+      !canUseSlotForInstance(slotRegistry, {
+        providerId: PROVIDER_ID,
+        hostId: runtime.hostId,
+        instanceId: runtime.instanceId,
+      })
+    ) {
+      return props.renderDefault();
+    }
+    return (
+      <ClientRuntimeProvider runtime={runtime}>
+        <EmbeddedThinkingBody {...props} />
+      </ClientRuntimeProvider>
+    );
+  };
+
+  const BoundComposerToggle = () => (
+    <ClientRuntimeProvider runtime={runtime}>
+      <ComposerTranslationToggle />
+    </ClientRuntimeProvider>
+  );
+
+  const BoundSettingsScreen = (props: PluginSurfaceProps) => (
+    <ClientRuntimeProvider runtime={runtime}>
+      <TranslationSettingsScreen {...props} />
+    </ClientRuntimeProvider>
+  );
 
   const removeRenderer = client.addTimelineRenderer({
     kind: THINKING_TRANSLATE_KIND,
     version: THINKING_TRANSLATE_VERSION,
     schema: thinkingTranslateItemSchema,
-    Component: ThinkingCard,
+    Component: BoundThinkingCard,
   });
 
   // Dynamic contributions:
-  // - When vivid-activity hosts the reasoning body slot and respectVividFold is on, we mount
-  //   EmbeddedThinkingBody inside Vivid's slot and unregister our standalone transformer so
-  //   Vivid keeps 100% ownership of headers, timers, step counts, and turn folding.
-  // - When Vivid slot is unavailable or respectVividFold is off, we register our standalone
-  //   transformer and render ThinkingCard (still yielding legacy folded turns when applicable).
+  // - Gate startup behind `isLoaded` so we never register or auto-translate before real host
+  //   settings arrive.
+  // - When vivid-activity hosts the reasoning body slot safely for this instance and
+  //   respectVividFold is on, mount EmbeddedThinkingBody inside Vivid's slot and unregister
+  //   our standalone transformer so Vivid keeps native turn folding and step rails.
+  // - When Vivid slot is unavailable (including multi-host v1 fallback) or respectVividFold
+  //   is off, register our host-isolated standalone transformer and render ThinkingCard.
   const syncController = createContributionSyncController({
-    getValues: () => getSettingsStoreSnapshot().values,
+    getValues: () => runtime.settingsStore.getSnapshot().values,
+    isLoaded: () => runtime.settingsStore.getSnapshot().loaded,
     slotRegistry,
+    providerId: PROVIDER_ID,
+    hostId: runtime.hostId,
+    instanceId: runtime.instanceId,
     registerSlotProvider: () =>
       slotRegistry.registerProvider({
-        id: "paseo-thinking-translate",
+        id: PROVIDER_ID,
         priority: 10,
-        Component: EmbeddedThinkingBody,
+        hostId: runtime.hostId,
+        instanceId: runtime.instanceId,
+        Component: BoundEmbeddedThinkingBody,
       }),
     registerTransformer: () =>
       client.addTimelineTransformer({
         id: "thinking-translate",
         query: { itemType: "reasoning" },
         transform: ({ item, phase }) => {
-          const current = getSettingsStoreSnapshot().values;
+          const current = runtime.settingsStore.getSnapshot().values;
           if (
             phase !== "streaming" &&
             current.respectVividFold &&
-            shouldYieldToVividFold(item.text)
+            runtime.vividCompat.shouldYieldToVividFold(item.text)
           ) {
             return undefined;
           }
@@ -113,20 +167,20 @@ export default function contribute(client: PluginClientContext) {
     registerComposerItem: () =>
       client.addComposerItem({
         id: "thinking-translate-toggle",
-        Component: ComposerTranslationToggle,
+        Component: BoundComposerToggle,
       }),
     nudge,
   });
   contributionSync = syncController;
 
   syncController.sync();
-  const unsubscribeStore = subscribeSettingsStore(syncController.sync);
+  const unsubscribeStore = runtime.settingsStore.subscribe(syncController.sync);
 
   const removeSettingsScreen = client.addSettingsScreen({
     id: "translation",
     title: messages.message("settings.title"),
     icon: "Languages",
-    Component: TranslationSettingsScreen,
+    Component: BoundSettingsScreen,
   });
 
   const removeToggleCommand = client.addCommandCenterItem({
@@ -136,8 +190,8 @@ export default function contribute(client: PluginClientContext) {
     keywords: ["thinking", "translate", "toggle", "reasoning", "翻译", "思考"],
     context: "global",
     async onSelect() {
-      const current = getSettingsStoreSnapshot().values.enabled;
-      await patchTranslationSettings({ enabled: !current });
+      const current = runtime.settingsStore.getSnapshot().values.enabled;
+      await runtime.settingsStore.patchTranslationSettings({ enabled: !current });
     },
   });
 
@@ -148,8 +202,10 @@ export default function contribute(client: PluginClientContext) {
     keywords: ["thinking", "translate", "bilingual", "original", "双语", "译文", "原文"],
     context: "global",
     async onSelect() {
-      const current = getSettingsStoreSnapshot().values.displayMode;
-      await patchTranslationSettings({ displayMode: nextDisplayMode(current) });
+      const current = runtime.settingsStore.getSnapshot().values.displayMode;
+      await runtime.settingsStore.patchTranslationSettings({
+        displayMode: nextDisplayMode(current),
+      });
     },
   });
 
@@ -172,20 +228,20 @@ export default function contribute(client: PluginClientContext) {
     async onSubmit({ args, openSettings }) {
       const normalized = args.trim().toLowerCase();
       if (!normalized || normalized === "toggle") {
-        const current = getSettingsStoreSnapshot().values.enabled;
-        await patchTranslationSettings({ enabled: !current });
+        const current = runtime.settingsStore.getSnapshot().values.enabled;
+        await runtime.settingsStore.patchTranslationSettings({ enabled: !current });
         return;
       }
       if (normalized === "on") {
-        await patchTranslationSettings({ enabled: true });
+        await runtime.settingsStore.patchTranslationSettings({ enabled: true });
         return;
       }
       if (normalized === "off") {
-        await patchTranslationSettings({ enabled: false });
+        await runtime.settingsStore.patchTranslationSettings({ enabled: false });
         return;
       }
       if (normalized === "auto" || normalized === "manual") {
-        await patchTranslationSettings({ enabled: true, mode: normalized });
+        await runtime.settingsStore.patchTranslationSettings({ enabled: true, mode: normalized });
         return;
       }
       if (
@@ -193,7 +249,7 @@ export default function contribute(client: PluginClientContext) {
         normalized === "bilingual" ||
         normalized === "original"
       ) {
-        await patchTranslationSettings({ displayMode: normalized });
+        await runtime.settingsStore.patchTranslationSettings({ displayMode: normalized });
         return;
       }
       if (normalized === "settings" || normalized === "config") {
@@ -208,6 +264,7 @@ export default function contribute(client: PluginClientContext) {
     disposed = true;
     unsubscribeStore();
     syncController.dispose();
+    untrackLocalInstance();
     if (nudgeRegistration) {
       const remove = nudgeRegistration;
       nudgeRegistration = null;
@@ -219,7 +276,6 @@ export default function contribute(client: PluginClientContext) {
     void removeToggleCommand();
     void removeSettingsScreen();
     void removeRenderer();
-    unbindVividCompat();
-    unbindStore();
+    runtime.dispose();
   };
 }

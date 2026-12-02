@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import timers, { setImmediate as nextTurn } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import type { TranslationStreamEvent } from "../../shared/contracts.ts";
-import { DEFAULT_TRANSLATION_SETTINGS, type TranslationSettingsValues } from "../../shared/settings.ts";
+import {
+  canonicalCredentialDestination, computeTranslationProfileFingerprint, DEFAULT_TRANSLATION_SETTINGS,
+  type TranslationSettingsValues,
+} from "../../shared/settings.ts";
 import { TranslationCache } from "../cache.ts";
 import { CredentialStore } from "../credentials.ts";
 import { Translator } from "../translator.ts";
-import { canonicalCredentialDestination } from "../../shared/settings.ts";
 
 const text = "I will inspect the configuration and verify the result.";
 const other = "We should test the changes before deploying them.";
@@ -57,6 +60,10 @@ function mockStream(signal?: AbortSignal | null) {
   });
   signal?.addEventListener("abort", abort, { once: true });
   const send = (value: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+  const close = () => {
+    signal?.removeEventListener("abort", abort);
+    controller.close();
+  };
   return {
     // Node accepts a stream body even though React Native's merged Response type omits it.
     response: new Response(body as unknown as ConstructorParameters<typeof Response>[0], {
@@ -64,10 +71,8 @@ function mockStream(signal?: AbortSignal | null) {
     }),
     send,
     sendDelta(delta: string) { send({ choices: [{ delta: { content: delta } }] }); },
-    close() {
-      signal?.removeEventListener("abort", abort);
-      controller.close();
-    },
+    close,
+    finish() { send({ choices: [{ finish_reason: "stop" }] }); close(); },
   };
 }
 
@@ -106,13 +111,13 @@ test("concurrent streams and RPC share one upstream and replay the accumulated t
     },
   });
   await replayed.wait;
-  const rpc = translator.translateOnce({ text, forceRefresh: true });
+  const rpc = translator.translateOnce({ text });
   firstAbort.abort();
   await initial;
   assert.equal(requests, 1);
   assert.equal(upstreamSignal?.aborted, false);
   transport.sendDelta("检查配置并验证结果。");
-  transport.close();
+  transport.finish();
   await joining;
   assert.deepEqual(first.map((event) => event.type), ["started", "delta"]);
   assert.deepEqual(second.slice(0, 3), [
@@ -123,6 +128,7 @@ test("concurrent streams and RPC share one upstream and replay the accumulated t
   assert.equal(second[3].type, "done");
   const result = await rpc;
   assert.equal(result.ok && result.translatedText, translation);
+  assert.equal(result.ok && result.complete, true);
   assert.equal(requests, 1);
 });
 
@@ -290,7 +296,7 @@ test("looks up persisted streaming translations by context and falls back to con
     if (++requests === 1) return jsonReply();
     const transport = mockStream(init?.signal);
     transport.sendDelta(contextualTranslation);
-    transport.close();
+    transport.finish();
     return transport.response;
   };
   const { translator, credentials, root } = await makeTranslator(t, fetch);
@@ -303,11 +309,12 @@ test("looks up persisted streaming translations by context and falls back to con
   assert.equal(events.at(-1)?.type, "done");
   await translator.dispose();
 
-  const reader = new Translator({ settings: startSettings, cache: new TranslationCache(root), credentials, fetch });
+  const cache = new TranslationCache(root);
+  const reader = new Translator({ settings: startSettings, cache, credentials, fetch });
   try {
     const contextFreeHit = { hit: true, translatedText: translation, skipped: false, detectedLanguage: "en" };
     assert.deepEqual(
-      await reader.lookupCache([text, text, text, other], targetLanguage, [null, contextHint, "prev", null]),
+      await reader.lookupCache([text, text, text, other], targetLanguage, [null, contextHint, "prev", "missing hint"]),
       [
         contextFreeHit,
         { ...contextFreeHit, translatedText: contextualTranslation },
@@ -315,6 +322,9 @@ test("looks up persisted streaming translations by context and falls back to con
         { hit: false },
       ],
     );
+    const stats = await cache.getStats();
+    assert.equal(stats.hits, 2);
+    assert.equal(stats.misses, 2);
     assert.deepEqual(await reader.lookupCache([text, other]), [contextFreeHit, { hit: false }]);
     assert.equal(requests, 2);
   } finally {
@@ -356,9 +366,15 @@ test("does not probe an untrusted test destination with a saved key from another
     return jsonReply();
   }, { baseUrl: trustedBaseUrl, apiKeyEnvVar: "OPENAI_API_KEY" });
   credentials.setStoredKey(trustedDestination, { provider: "openai-compatible", baseUrl: trustedBaseUrl }, "sk-trusted-key");
+  const unsavedBaseUrl = "https://untrusted.example/v1";
+  const unsavedDestination = canonicalCredentialDestination("openai-compatible", unsavedBaseUrl)!;
+  credentials.setStoredKey(unsavedDestination, { provider: "openai-compatible", baseUrl: unsavedBaseUrl }, "fixture-stale-key");
+  const keyRead = t.mock.method(credentials, "resolveApiKey");
 
-  const result = await translator.testConnection({ baseUrl: "https://untrusted.example/v1" });
+  const result = await translator.testConnection({ baseUrl: unsavedBaseUrl });
   assert.equal(!result.ok && result.code, "not_configured");
+  assert.equal(!result.ok && result.message, "Enter an API key for this destination or save the provider configuration first.");
+  assert.equal(keyRead.mock.callCount(), 0);
   assert.equal(fetches, 0);
 });
 
@@ -472,4 +488,228 @@ test("connection testing honors overrides and plugin disposal cancels work and p
   const disk = new TranslationCache(root);
   assert.equal((await disk.getStats()).diskEntries, 1);
   await disk.close();
+});
+
+test("preserves short quoted fences and retries the next prose piece with Retry-After", async (t) => {
+  const fence = "> ~~~ts\n> const unchanged = true;  \n>\n> ~~~";
+  const input = `${text}\n\n${fence}\n\n${other}`;
+  const sources: string[] = [];
+  const { translator } = await makeTranslator(t, async (_request, init) => {
+    const source = sourceText(init);
+    sources.push(source);
+    if (sources.length === 2) return new Response(null, { status: 503, headers: { "retry-after": "0" } });
+    return jsonReply(source);
+  });
+  const delay = t.mock.method(timers, "setTimeout");
+  syncBuiltinESMExports();
+  try {
+    const result = await translator.translateOnce({ text: input });
+    assert.equal(result.ok && result.translatedText, input);
+    assert.equal(result.ok && result.complete, true);
+    assert.deepEqual(sources, [text, other, other]);
+    assert.deepEqual(delay.mock.calls.map((call) => call.arguments[0]), [0]);
+  } finally {
+    delay.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("keeps leading fence indentation and trailing fence line endings separate in cache entries", async (t) => {
+  const inputs = [
+    `  \`\`\`js\nunchanged();\n\`\`\`\n\n${text}`,
+    `\`\`\`js\nunchanged();\n\`\`\`\n\n${text}`,
+    `${text}\r\n\r\n~~~ts\r\nunchanged();\r\n~~~  \r\n`,
+    `${text}\r\n\r\n~~~ts\r\nunchanged();\r\n~~~`,
+  ];
+  let requests = 0;
+  const { translator } = await makeTranslator(t, async (_request, init) => {
+    requests += 1;
+    return jsonReply(sourceText(init));
+  });
+  for (const text of inputs) {
+    const result = await translator.translateOnce({ text });
+    assert.ok(result.ok && !result.fromCache);
+    assert.equal(result.translatedText, text);
+  }
+  assert.equal(requests, inputs.length);
+});
+
+test("reports a compatible EOF as incomplete and caches only fully confirmed translations", async (t) => {
+  const settings = { ...startSettings, customPrompt: "Keep identifiers verbatim." };
+  let calls = 0;
+  const { translator, cache } = await makeTranslator(t, async (_request, init) => {
+    const transport = mockStream(init?.signal);
+    transport.sendDelta(translation);
+    if (++calls === 1) transport.close();
+    else transport.finish();
+    return transport.response;
+  }, settings);
+
+  const events: TranslationStreamEvent[] = [];
+  await translator.streamTranslate({ text, streamDeltas: false }, {
+    signal: new AbortController().signal, push: (event) => { events.push(event); },
+  });
+  assert.deepEqual(events.map((event) => event.type), ["started", "done"]);
+  const done = events[1];
+  assert.ok(done.type === "done");
+  assert.equal(done.translatedText, translation);
+  assert.equal(done.complete, false);
+  assert.equal(done.configFingerprint, computeTranslationProfileFingerprint(settings));
+  assert.equal((await cache.getStats()).memoryEntries, 0);
+  assert.deepEqual(await translator.lookupCache([text]), [{ hit: false }]);
+
+  const result = await translator.translateOnce({ text });
+  assert.ok(result.ok);
+  assert.equal(result.complete, true);
+  assert.equal(result.configFingerprint, done.configFingerprint);
+  assert.equal((await cache.getStats()).memoryEntries, 1);
+  const cached = await translator.translateOnce({ text });
+  assert.ok(cached.ok && cached.fromCache && cached.complete);
+  assert.equal(calls, 2);
+});
+
+test("leaves a whole multi-piece translation uncached when any piece lacks a terminal event", async (t) => {
+  const input = `${text}\n\n~~~js\nunchanged()\n~~~\n\n${other}`;
+  const { translator, cache } = await makeTranslator(t, async (_request, init) => {
+    const source = sourceText(init);
+    const transport = mockStream(init?.signal);
+    transport.sendDelta(source);
+    if (source === text) transport.close();
+    else transport.finish();
+    return transport.response;
+  });
+  const result = await translator.translateOnce({ text: input });
+  assert.equal(result.ok && result.translatedText, input);
+  assert.equal(result.ok && result.complete, false);
+  assert.equal((await cache.getStats()).memoryEntries, 0);
+});
+
+test("fails filtered OpenAI and unsafe Gemini translations without caching partial text", async (t) => {
+  for (const provider of ["openai-compatible", "gemini"] as const) {
+    const baseUrl = "https://fixture.example/v1";
+    const { translator, credentials, cache } = await makeTranslator(t, async (_request, init) => {
+      const transport = mockStream(init?.signal);
+      if (provider === "gemini") {
+        transport.send({ candidates: [{ content: { parts: [{ text: "部分译文" }] } }] });
+        transport.send({ candidates: [{ finishReason: "SAFETY" }] });
+      } else {
+        transport.sendDelta("部分译文");
+        transport.send({ choices: [{ finish_reason: "content_filter" }] });
+      }
+      transport.close();
+      return transport.response;
+    }, { provider, baseUrl });
+    credentials.setStoredKey(canonicalCredentialDestination(provider, baseUrl)!, { provider, baseUrl }, "fixture-provider-key");
+    const events: TranslationStreamEvent[] = [];
+    await translator.streamTranslate({ text, streamDeltas: false }, {
+      signal: new AbortController().signal, push: (event) => { events.push(event); },
+    });
+    assert.deepEqual(events.map(({ type }) => type), ["started", "error"]);
+    const error = events[1];
+    assert.ok(error.type === "error");
+    assert.equal(error.code, "upstream_error");
+    assert.equal(error.retryable, false);
+    assert.equal((await cache.getStats()).memoryEntries, 0);
+  }
+});
+
+test("force refresh and credential rotations isolate in-flight requests", { timeout: 5000 }, async (t) => {
+  const baseUrl = "https://fixture.example/v1";
+  const destination = canonicalCredentialDestination("openai-compatible", baseUrl)!;
+  const meta = { provider: "openai-compatible", baseUrl } as const;
+  const ready = [gate(), gate(), gate()];
+  const requests: { stream: ReturnType<typeof mockStream>; authorization: string | null }[] = [];
+  const { translator, credentials } = await makeTranslator(t, async (_request, init) => {
+    const stream = mockStream(init?.signal);
+    requests.push({ stream, authorization: new Headers(init?.headers).get("authorization") });
+    ready[requests.length - 1].open();
+    return stream.response;
+  }, { baseUrl });
+  credentials.setStoredKey(destination, meta, "fixture-first-key");
+  const initial = translator.translateOnce({ text });
+  await ready[0].wait;
+  const forced = translator.translateOnce({ text, forceRefresh: true });
+  await ready[1].wait;
+  credentials.setStoredKey(destination, meta, "fixture-rotated-key");
+  const rotated = translator.translateOnce({ text });
+  await ready[2].wait;
+  assert.deepEqual(requests.map(({ authorization }) => authorization), [
+    "Bearer fixture-first-key", "Bearer fixture-first-key", "Bearer fixture-rotated-key",
+  ]);
+  for (const [index, { stream }] of requests.entries()) {
+    stream.sendDelta(`译文 ${index}`);
+    stream.finish();
+  }
+  const results = await Promise.all([initial, forced, rotated]);
+  assert.deepEqual(results.map((result) => result.ok && result.translatedText), ["译文 0", "译文 1", "译文 2"]);
+});
+
+test("disabling translation aborts active and queued jobs including forced refreshes", { timeout: 5000 }, async (t) => {
+  const running = gate();
+  let attempts = 0;
+  let upstreamSignal: AbortSignal | null | undefined;
+  const { translator, cache } = await makeTranslator(t, async (_request, init) => {
+    if (++attempts > 1) return jsonReply();
+    upstreamSignal = init?.signal;
+    const stream = mockStream(upstreamSignal);
+    running.open();
+    return stream.response;
+  }, { maxConcurrency: 1 });
+  const active = translator.translateOnce({ text, forceRefresh: true });
+  await running.wait;
+  const queued = translator.translateOnce({ text: other, forceRefresh: true });
+  await nextTurn();
+  translator.updateSettings({ ...startSettings, enabled: false, maxConcurrency: 8 });
+  for (const request of [active, queued, translator.translateOnce({ text })]) {
+    const result = await request;
+    assert.ok(!result.ok);
+    assert.equal(result.code, "disabled");
+    assert.equal(result.retryable, false);
+  }
+  assert.equal(upstreamSignal?.aborted, true);
+  assert.equal(attempts, 1);
+  assert.equal((await cache.getStats()).memoryEntries, 0);
+  assert.equal((await translator.testConnection()).ok, true);
+  translator.updateSettings(startSettings, false);
+  const unavailable = await translator.translateOnce({ text });
+  assert.equal(!unavailable.ok && unavailable.code, "disabled");
+  translator.updateSettings(startSettings);
+  assert.equal((await translator.translateOnce({ text })).ok, true);
+  assert.equal(attempts, 3);
+});
+
+test("a delta-free subscription still aborts upstream after its only subscriber cancels", { timeout: 5000 }, async (t) => {
+  const running = gate();
+  let upstreamSignal: AbortSignal | null | undefined;
+  const { translator } = await makeTranslator(t, async (_request, init) => {
+    upstreamSignal = init?.signal;
+    const stream = mockStream(upstreamSignal);
+    stream.sendDelta("部分译文");
+    running.open();
+    return stream.response;
+  });
+  const controller = new AbortController();
+  const events: string[] = [];
+  const pending = translator.streamTranslate({ text, streamDeltas: false }, {
+    signal: controller.signal, push: (event) => { events.push(event.type); },
+  });
+  await running.wait;
+  await nextTurn();
+  controller.abort();
+  await pending;
+  assert.equal(upstreamSignal?.aborted, true);
+  assert.deepEqual(events, ["started"]);
+});
+
+test("cache lookup skips matching prose and pure code with zero misses even when caching is off", async (t) => {
+  const code = "```\nfoo();\n```";
+  const { translator, cache } = await makeTranslator(t, async () => assert.fail("cache lookup called upstream"));
+  const expected = [
+    { hit: true, translatedText: text, skipped: true, skipReason: "same_language", detectedLanguage: "en" },
+    { hit: true, translatedText: code, skipped: true, skipReason: "empty" },
+  ];
+  assert.deepEqual(await translator.lookupCache([text, code], "en", ["hint", "hint"]), expected);
+  translator.updateSettings({ ...startSettings, cacheEnabled: false });
+  assert.deepEqual(await translator.lookupCache([text, code], "en"), expected);
+  assert.equal((await cache.getStats()).misses, 0);
 });

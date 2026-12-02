@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import files from "node:fs/promises";
 import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { makeCacheKey, TranslationCache, type CacheIdentity } from "../cache.ts";
 import { CredentialStore, redactSecrets } from "../credentials.ts";
 import { pluginDataDirectory } from "../storage.ts";
 import {
-  canonicalCredentialDestination, isEnvVarApprovedForDestination,
+  canonicalCredentialDestination, computeTranslationProfileFingerprint, DEFAULT_TRANSLATION_SETTINGS,
+  isEnvVarApprovedForDestination, isLocalEndpointUrl, isValidEndpointUrl, normalizeCacheBaseUrl,
 } from "../../shared/settings.ts";
 
 async function createTemp(t: TestContext): Promise<string> {
@@ -32,6 +37,31 @@ test("canonicalizes destinations and approves only their matching environment va
   assert.equal(isEnvVarApprovedForDestination({ provider: "openai-compatible", baseUrl: "https://untrusted.example/v1", apiKeyEnvVar: "OPENAI_API_KEY", approvedDestination: "openai-compatible:https://other.example/v1" }), false);
   assert.equal(isEnvVarApprovedForDestination({ provider: "openai-compatible", baseUrl: "http://127.0.0.1:11434/v1", apiKeyEnvVar: "OPENAI_API_KEY", approvedDestination: "" }), false);
   assert.equal(isEnvVarApprovedForDestination({ provider: "google-free", baseUrl: "https://translate.googleapis.com", apiKeyEnvVar: "ANY_KEY", approvedDestination: "google-free:https://translate.googleapis.com" }), false);
+  const binding = {
+    provider: "openai-compatible", baseUrl: "https://untrusted.example/v1",
+    apiKeyEnvVar: "MY_KEY", approvedDestination: "openai-compatible:https://untrusted.example/v1",
+  } as const;
+  assert.equal(isEnvVarApprovedForDestination({ ...binding, approvedEnvVarName: " MY_KEY " }), true);
+  assert.equal(isEnvVarApprovedForDestination({ ...binding, approvedEnvVarName: "" }), true);
+  assert.equal(isEnvVarApprovedForDestination({ ...binding, approvedEnvVarName: "OLD_KEY" }), false);
+});
+
+test("shares strict endpoint validation and case-sensitive profile normalization", () => {
+  assert.equal(isLocalEndpointUrl(" https://[::1]:8443/v1 "), true);
+  assert.equal(isLocalEndpointUrl("http://localhost.evil.com"), false);
+  assert.equal(isLocalEndpointUrl("http://user@localhost"), false);
+  assert.equal(isLocalEndpointUrl("ftp://127.0.0.1"), false);
+  assert.equal(isValidEndpointUrl("https://localhost.evil.com"), true);
+  assert.equal(isValidEndpointUrl("https://name@example.test"), false);
+  assert.equal(isValidEndpointUrl(""), false);
+  assert.equal(normalizeCacheBaseUrl(" HTTPS://EXAMPLE.test/Proxy/V1///?Route=A#ignored "), "https://example.test/Proxy/V1?Route=A");
+  assert.equal(normalizeCacheBaseUrl(" Invalid/Proxy/// "), "Invalid/Proxy");
+
+  const profile = { ...DEFAULT_TRANSLATION_SETTINGS, baseUrl: "https://example.test/Proxy/V1" };
+  const fingerprint = computeTranslationProfileFingerprint(profile);
+  assert.equal(computeTranslationProfileFingerprint({ ...profile, baseUrl: "HTTPS://EXAMPLE.TEST/Proxy/V1/#x" }), fingerprint);
+  assert.notEqual(computeTranslationProfileFingerprint({ ...profile, baseUrl: "https://example.test/proxy/v1" }), fingerprint);
+  assert.notEqual(computeTranslationProfileFingerprint({ ...profile, skipSameLanguage: false }), fingerprint);
 });
 
 test("stores v2 credentials privately and isolates every destination", async (t) => {
@@ -121,6 +151,74 @@ test("ignores v2 entries whose map key does not match the stored provider and ba
   assert.equal(credentials.getStoredKey(destinationB), "matching-entry-key");
 });
 
+test("preserves corrupt or unsupported credential files on set and clear", async (t) => {
+  const root = await createTemp(t);
+  const filename = join(root, "secrets.json");
+  const credentials = new CredentialStore(root);
+  const meta = { provider: "openai-compatible", baseUrl: "https://example.test/v1" } as const;
+  const destination = canonicalCredentialDestination(meta.provider, meta.baseUrl)!;
+  for (const contents of ['{"unfinished"', '{"version":2,"destinations":[]}', '{"version":42,"destinations":{}}']) {
+    await writeFile(filename, contents);
+    assert.equal(credentials.getStoredKey(destination), null);
+    assert.equal(credentials.getCredentialStatus({ destination, apiKeyEnvVar: "", allowEnv: false }).hasStoredKey, false);
+    assert.throws(() => credentials.setStoredKey(destination, meta, "fixture-replacement"), /corrupted or uses an unsupported format/);
+    assert.throws(() => credentials.clearStoredKey(destination), /corrupted or uses an unsupported format/);
+    assert.equal(await readFile(filename, "utf8"), contents);
+    assert.equal(credentials.getRevision(), 0);
+  }
+});
+
+test("caches credential file reads, repairs only changed permissions, and versions successful writes", async (t) => {
+  const root = await createTemp(t);
+  const filename = join(root, "secrets.json");
+  const store = new CredentialStore(root);
+  const meta = { provider: "openai-compatible", baseUrl: "https://[::1]:8443/v1" } as const;
+  const destination = canonicalCredentialDestination(meta.provider, meta.baseUrl)!;
+  const status = { ...meta, destination, apiKeyEnvVar: "", allowEnv: false };
+  assert.equal(store.getCredentialStatus(status).keyRequired, false);
+  assert.equal(store.getCredentialStatus({ ...status, provider: "anthropic" }).keyRequired, true);
+  assert.equal(store.getCredentialStatus({ ...status, provider: "google-free" }).keyRequired, false);
+  assert.equal(store.getCredentialStatus({ ...status, baseUrl: "http://localhost.evil.com" }).keyRequired, true);
+  store.setStoredKey(destination, meta, "fixture-first-key");
+  assert.equal(store.getRevision(), 1);
+
+  const read = t.mock.method(fs, "readFileSync");
+  const directoryMode = t.mock.method(fs, "chmodSync");
+  const fileMode = t.mock.method(fs, "fchmodSync");
+  syncBuiltinESMExports();
+  try {
+    assert.equal(store.getStoredKey(destination), "fixture-first-key");
+    assert.equal(store.getStoredKey(destination), "fixture-first-key");
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(directoryMode.mock.callCount(), 0);
+    assert.equal(fileMode.mock.callCount(), 0);
+
+    await chmod(root, 0o755);
+    await chmod(filename, 0o644);
+    assert.equal(store.getStoredKey(destination), "fixture-first-key");
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(directoryMode.mock.callCount(), 1);
+    assert.equal(fileMode.mock.callCount(), 1);
+
+    store.setStoredKey(destination, meta, "fixture-next-key");
+    assert.equal(store.getRevision(), 2);
+    assert.equal(store.getStoredKey(destination), "fixture-next-key");
+    assert.equal(read.mock.callCount(), 2);
+    const anotherStore = new CredentialStore(root);
+    anotherStore.setStoredKey(destination, meta, "fixture-external-key");
+    assert.equal(store.getStoredKey(destination), "fixture-external-key");
+    store.clearStoredKey(destination);
+    store.clearStoredKey(destination);
+    assert.equal(store.getRevision(), 3);
+    assert.equal(store.getStoredKey(destination), null);
+  } finally {
+    read.mock.restore();
+    directoryMode.mock.restore();
+    fileMode.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("redacts raw and encoded secrets, authorization headers, API-key headers, and tokens in URLs", () => {
   const key = "fake + key / value";
   const source = [
@@ -156,6 +254,14 @@ test("cache identity trims source and includes all output-affecting inputs", () 
     { customPrompt: "Preserve parentheses" }, { contextHint: "Earlier segment" }, { baseUrl: "https://other.example.test/v1" },
   ];
   for (const variant of variants) assert.notEqual(key, makeCacheKey({ ...identity, ...variant }));
+  assert.equal(key, makeCacheKey({ ...identity, baseUrl: "HTTPS://EXAMPLE.TEST/v1//#ignored" }));
+  assert.notEqual(key, makeCacheKey({ ...identity, baseUrl: "https://example.test/V1" }));
+  for (const providerIdentity of [
+    { ...identity, provider: "google-free" as const },
+    { ...identity, model: "tencent/Hunyuan-MT-7B" },
+  ]) {
+    assert.equal(makeCacheKey(providerIdentity), makeCacheKey({ ...providerIdentity, contextHint: "Ignored context" }));
+  }
 });
 
 test("cache has a 500-entry memory LRU, 1000-entry disk LRU, and reloads and clears on disk", async (t) => {
@@ -197,4 +303,53 @@ test("a corrupt disk snapshot is a cold cache and gets replaced atomically", asy
   await cache.flush();
   assert.deepEqual(JSON.parse(await readFile(filename, "utf8")), [[keyFor(42), entry]]);
   await cache.close();
+});
+
+test("sequential cold hits reuse one disk snapshot and batch read-only LRU writes", async (t) => {
+  const root = await createTemp(t);
+  const filename = join(root, "cache.json");
+  await writeFile(filename, JSON.stringify(Array.from({ length: 10 }, (_, index) => [keyFor(index), entry])));
+  const read = t.mock.method(files, "readFile");
+  const rename = t.mock.method(files, "rename");
+  syncBuiltinESMExports();
+  const cache = new TranslationCache(root);
+  try {
+    assert.equal((await cache.getStats()).memoryEntries, 0);
+    for (const index of [3, 2, 1, 0]) assert.deepEqual(await cache.get(keyFor(index)), entry);
+    assert.equal(read.mock.callCount(), 1);
+    await delay(450);
+    assert.equal(rename.mock.callCount(), 0);
+    assert.deepEqual(await cache.get(keyFor(4), { recordStats: false }), entry);
+    assert.equal(await cache.get(keyFor(99), { recordStats: false }), undefined);
+    const stats = await cache.getStats();
+    assert.equal(stats.hits, 4);
+    assert.equal(stats.misses, 0);
+    await cache.flush();
+    assert.equal(rename.mock.callCount(), 1);
+    assert.deepEqual(await cache.get(keyFor(5)), entry);
+    assert.equal(read.mock.callCount(), 2);
+  } finally {
+    await cache.close();
+    read.mock.restore();
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("disk byte budget clips the oldest entries and reports the actual byte size", async (t) => {
+  const root = await createTemp(t);
+  const cache = new TranslationCache(root);
+  const largeEntry = { translatedText: "译".repeat(2 * 1024 * 1024), skipped: false };
+  for (const index of [1, 2, 3]) await cache.set(keyFor(index), largeEntry);
+  await cache.close();
+  const filename = join(root, "cache.json");
+  const stats = await cache.getStats();
+  assert.equal(stats.diskEntries, 2);
+  assert.equal(stats.diskBytes, (await stat(filename)).size);
+  assert.ok(stats.diskBytes <= 16 * 1024 * 1024);
+  const reloaded = new TranslationCache(root);
+  assert.equal(await reloaded.get(keyFor(1)), undefined);
+  assert.equal((await reloaded.get(keyFor(2)))?.translatedText.length, largeEntry.translatedText.length);
+  assert.equal((await reloaded.get(keyFor(3)))?.translatedText.length, largeEntry.translatedText.length);
+  await reloaded.close();
 });

@@ -9,6 +9,7 @@
     "resetLabel": "Restore default settings",
     "savedToast": "Translation settings saved",
     "saveFailedToast": "Failed to save settings: {{error}}",
+    "saveFailedFallback": "Please try again.",
     "discardedToast": "Unsaved provider changes discarded",
     "sections": {
       "general": "General & Translation",
@@ -72,6 +73,7 @@
       "baseUrlLabel": "Base URL",
       "baseUrlHint": "API endpoint base URL.",
       "baseUrlPlaceholder": "https://api.openai.com/v1",
+      "baseUrlInvalid": "Enter a valid http(s) Base URL without embedded credentials.",
       "modelLabel": "Model",
       "modelHint": "Model identifier used for translation.",
       "modelPlaceholder": "gpt-4.1-mini",
@@ -144,6 +146,7 @@
     "viewBilingual": "Dual",
     "viewOriginal": "Orig",
     "translateAction": "Translate",
+    "translateRemainingAction": "Translate remaining",
     "copyAction": "Copy",
     "expandA11y": "Expand thinking card",
     "collapseA11y": "Collapse thinking card",

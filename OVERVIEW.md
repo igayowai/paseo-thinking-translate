@@ -28,7 +28,7 @@ API keys are stored only on the daemon host in a local file with owner-only perm
 - Enable thinking translation: turns translation on or off immediately across connected clients.
 - Translation mode: automatic translation when expanded, or manual per-block translation.
 - Target language: Simplified Chinese, Traditional Chinese, English, Japanese, Korean, French, German, and Spanish.
-- Display timing (`streamStyle`): paragraph-stable after completion (default), translate once after thinking completes, or live debounced tail streaming.
+- Display timing (`streamStyle`): paragraph-stable after completion (default), wait until thinking completes (translating multi-paragraph reasoning concurrently and displaying each paragraph progressively in place), or live debounced tail streaming.
 - Skip same language: skips upstream calls when the reasoning text (ignoring fenced code blocks, inline code, URLs, and paths) is already in the target language.
 - Display mode: choose translated, bilingual, or original as the default view, and override per reasoning block at any time.
 - Expansion and folding: follow Vivid Activity or expand only the latest thinking block by default, keep collapsed blocks free of upstream requests unless enabled, and respect Vivid Activity turn folding.
@@ -37,7 +37,7 @@ API keys are stored only on the daemon host in a local file with owner-only perm
 
 ## Data handling and limits
 
-When a translation runs (or when you click Test connection), the daemon sends the reasoning text (and, in live streaming mode, a short preceding context hint) to the translation endpoint you configured. Local translation cache entries are stored on the daemon host at `~/.paseo/plugin-data/paseo-thinking-translate/cache.json` (`0600`).
+When a translation runs, the daemon sends the reasoning text to the translation endpoint you configured. For multi-paragraph reasoning (including paragraph mode, multi-paragraph after completion, and live streaming mode), general-purpose LLM providers also receive a short preceding context hint of up to 240 characters to keep terminology consistent; Hunyuan-MT prompt templates and Google Translate (free) do not send context hints. Clicking Test connection sends a fixed short sample sentence to verify connectivity. When using Google Translate (free), the source text is sent via GET query parameters. Local translation cache entries are stored on the daemon host at `~/.paseo/plugin-data/paseo-thinking-translate/cache.json` (`0600`).
 
 To coordinate with Vivid Activity, the server reads `~/.paseo/config.json` and `~/.paseo/plugin-settings/vivid-activity/display.json` read-only, and queries the active agent's projected timeline through the Paseo SDK to identify folded turns. None of this local configuration or timeline metadata is sent to external services.
 

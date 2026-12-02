@@ -6,9 +6,14 @@ import {
   type DynamicContributionSettings,
 } from "../contribution-sync.ts";
 import {
+  allocateSlotInstanceId,
+  canUseSlotForInstance,
   getReasoningBodySlotRegistry,
   REASONING_BODY_SLOT_SYMBOL,
+  SLOT_INSTANCES_SYMBOL,
+  trackLocalSlotInstance,
   type ReasoningBodySlotProvider,
+  type ReasoningBodySlotRegistry,
 } from "../reasoning-slot.ts";
 import {
   getSettingsStoreSnapshot,
@@ -21,6 +26,7 @@ const DummyComponent = () => null;
 function clearGlobalRegistry(): void {
   const hostGlobal = globalThis as Record<PropertyKey, unknown>;
   delete hostGlobal[REASONING_BODY_SLOT_SYMBOL];
+  delete hostGlobal[SLOT_INSTANCES_SYMBOL];
 }
 
 describe("client/reasoning-slot.ts cross-plugin slot registry", () => {
@@ -189,6 +195,120 @@ describe("client/reasoning-slot.ts cross-plugin slot registry", () => {
       "host:none",
       "host:paseo-thinking-translate",
     ]);
+  });
+
+  it("isolates multiple installations by unique token and safely falls back on unscoped multi-host v1", () => {
+    const reg = getReasoningBodySlotRegistry();
+    const releaseVivid = reg.registerHost("vivid-activity");
+
+    const providerA: ReasoningBodySlotProvider = {
+      id: "paseo-thinking-translate",
+      priority: 10,
+      instanceId: "inst-host-a",
+      Component: DummyComponent,
+    };
+    const providerB: ReasoningBodySlotProvider = {
+      id: "paseo-thinking-translate",
+      priority: 10,
+      instanceId: "inst-host-b",
+      Component: () => null,
+    };
+
+    // Single unscoped instance -> normal v1 slot usage
+    const removeA = reg.registerProvider(providerA);
+    assert.equal(reg.hasActiveHost(), true);
+    assert.equal(
+      canUseSlotForInstance(reg, {
+        providerId: "paseo-thinking-translate",
+        instanceId: "inst-host-a",
+      }),
+      true,
+    );
+    assert.equal(reg.getActiveProvider(), providerA);
+
+    // Second unscoped instance connects -> multi-host safety fallback engages
+    const removeB = reg.registerProvider(providerB);
+    assert.equal(reg.hasActiveHost(), false);
+    assert.equal(
+      canUseSlotForInstance(reg, {
+        providerId: "paseo-thinking-translate",
+        instanceId: "inst-host-a",
+      }),
+      false,
+    );
+    assert.equal(
+      canUseSlotForInstance(reg, {
+        providerId: "paseo-thinking-translate",
+        instanceId: "inst-host-b",
+      }),
+      false,
+    );
+    assert.equal(reg.getActiveProvider(), null);
+
+    // Unmounting Host B deletes ONLY B; Host A stays intact and resumes Vivid v1 slot
+    removeB();
+    assert.equal(reg.hasActiveHost(), true);
+    assert.equal(
+      canUseSlotForInstance(reg, {
+        providerId: "paseo-thinking-translate",
+        instanceId: "inst-host-a",
+      }),
+      true,
+    );
+    assert.equal(reg.getActiveProvider(), providerA);
+
+    removeA();
+    assert.equal(reg.getActiveProvider(), null);
+    releaseVivid();
+  });
+
+  it("supports hostId-scoped multi-host slot isolation simultaneously", () => {
+    const reg = getReasoningBodySlotRegistry();
+    const releaseHostA = reg.registerHost("vivid-activity", "host-a");
+    const releaseHostB = reg.registerHost("vivid-activity", "host-b");
+
+    const providerA: ReasoningBodySlotProvider = {
+      id: "paseo-thinking-translate",
+      priority: 10,
+      hostId: "host-a",
+      instanceId: "inst-a",
+      Component: DummyComponent,
+    };
+    const providerB: ReasoningBodySlotProvider = {
+      id: "paseo-thinking-translate",
+      priority: 10,
+      hostId: "host-b",
+      instanceId: "inst-b",
+      Component: () => null,
+    };
+
+    const removeA = reg.registerProvider(providerA);
+    const removeB = reg.registerProvider(providerB);
+
+    assert.equal(reg.hasActiveHost("host-a"), true);
+    assert.equal(reg.hasActiveHost("host-b"), true);
+    assert.equal(reg.hasActiveHost("host-c"), false);
+    assert.equal(
+      canUseSlotForInstance(reg, {
+        providerId: "paseo-thinking-translate",
+        hostId: "host-a",
+        instanceId: "inst-a",
+      }),
+      true,
+    );
+    assert.equal(reg.getActiveProvider("host-a"), providerA);
+    assert.equal(reg.getActiveProvider("host-b"), providerB);
+
+    // Removing Host B does not disrupt Host A
+    removeB();
+    releaseHostB();
+    assert.equal(reg.hasActiveHost("host-b"), false);
+    assert.equal(reg.getActiveProvider("host-b"), null);
+    assert.equal(reg.hasActiveHost("host-a"), true);
+    assert.equal(reg.getActiveProvider("host-a"), providerA);
+
+    removeA();
+    releaseHostA();
   });
 });
 
@@ -533,6 +653,193 @@ describe("client/contribution-sync.ts reentrancy & lifecycle", () => {
 
     controller.dispose();
     assert.equal(controller.hasActiveTransformer(), false);
+  });
+
+  it("gates registrations behind isLoaded until real host settings finish loading", () => {
+    const slotRegistry = getReasoningBodySlotRegistry();
+    let loaded = false;
+    let settings: DynamicContributionSettings = {
+      enabled: true,
+      respectVividFold: true,
+      showComposerToggle: true,
+    };
+
+    let providerCount = 0;
+    let transformerCount = 0;
+    let composerCount = 0;
+
+    const controller = createContributionSyncController({
+      getValues: () => settings,
+      isLoaded: () => loaded,
+      slotRegistry,
+      registerSlotProvider: () => {
+        providerCount += 1;
+        return () => {};
+      },
+      registerTransformer: () => {
+        transformerCount += 1;
+        return () => {};
+      },
+      registerComposerItem: () => {
+        composerCount += 1;
+        return () => {};
+      },
+      nudge: () => {},
+    });
+
+    // Before settings load -> nothing registers even though default values have enabled: true
+    controller.sync();
+    assert.equal(providerCount, 0);
+    assert.equal(transformerCount, 0);
+    assert.equal(composerCount, 0);
+    assert.equal(controller.hasActiveTransformer(), false);
+
+    // Real settings arrive with enabled: false -> still no transformer/provider
+    loaded = true;
+    settings = { enabled: false, respectVividFold: true, showComposerToggle: false };
+    controller.sync();
+    assert.equal(providerCount, 0);
+    assert.equal(transformerCount, 0);
+    assert.equal(composerCount, 0);
+
+    // Turning enabled: true now registers normally
+    settings = { enabled: true, respectVividFold: true, showComposerToggle: true };
+    controller.sync();
+    assert.equal(providerCount, 1);
+    assert.equal(transformerCount, 1);
+    assert.equal(composerCount, 1);
+    assert.equal(controller.hasActiveTransformer(), true);
+
+    controller.dispose();
+  });
+
+  it("unregisters slot providers and falls back to standalone transformers on a legacy v1 registry without canUseSlotForInstance, then recovers when second host unmounts", () => {
+    // Simulate an older vivid-activity v1 registry lacking `canUseSlotForInstance`
+    // and storing providers in a single Map keyed by `provider.id`.
+    const legacyProviders = new Map<string, ReasoningBodySlotProvider>();
+    const legacyListeners = new Set<() => void>();
+    let legacyHostCount = 0;
+    const notifyLegacy = () => {
+      for (const listener of [...legacyListeners]) listener();
+    };
+    const legacyRegistry: ReasoningBodySlotRegistry = {
+      version: 1,
+      registerHost() {
+        legacyHostCount += 1;
+        notifyLegacy();
+        return () => {
+          legacyHostCount = Math.max(0, legacyHostCount - 1);
+          notifyLegacy();
+        };
+      },
+      hasActiveHost() {
+        return legacyHostCount > 0;
+      },
+      registerProvider(provider) {
+        legacyProviders.set(provider.id, provider);
+        notifyLegacy();
+        return () => {
+          if (legacyProviders.get(provider.id) === provider) {
+            legacyProviders.delete(provider.id);
+            notifyLegacy();
+          }
+        };
+      },
+      getActiveProvider() {
+        return legacyProviders.values().next().value ?? null;
+      },
+      subscribe(listener) {
+        legacyListeners.add(listener);
+        return () => {
+          legacyListeners.delete(listener);
+        };
+      },
+    };
+    assert.equal(legacyRegistry.canUseSlotForInstance, undefined);
+
+    const releaseLegacyVivid = legacyRegistry.registerHost("vivid-activity");
+    const settings: DynamicContributionSettings = {
+      enabled: true,
+      respectVividFold: true,
+      showComposerToggle: false,
+    };
+
+    const instanceA = allocateSlotInstanceId("paseo-thinking-translate");
+    const instanceB = allocateSlotInstanceId("paseo-thinking-translate");
+    assert.notEqual(instanceA, instanceB);
+
+    const untrackA = trackLocalSlotInstance("paseo-thinking-translate", instanceA);
+    const providerA: ReasoningBodySlotProvider = {
+      id: "paseo-thinking-translate",
+      priority: 10,
+      instanceId: instanceA,
+      Component: DummyComponent,
+    };
+    const controllerA = createContributionSyncController({
+      getValues: () => settings,
+      slotRegistry: legacyRegistry,
+      providerId: "paseo-thinking-translate",
+      instanceId: instanceA,
+      registerSlotProvider: () => legacyRegistry.registerProvider(providerA),
+      registerTransformer: () => () => {},
+      registerComposerItem: () => () => {},
+      nudge: () => {},
+    });
+
+    // Host A alone -> registers slot provider on legacy v1 registry and yields standalone transformer
+    controllerA.sync();
+    assert.equal(legacyRegistry.getActiveProvider(), providerA);
+    assert.equal(controllerA.hasActiveTransformer(), false);
+
+    // Host B joins (separate bundle sharing globalThis[SLOT_INSTANCES_SYMBOL])
+    const untrackB = trackLocalSlotInstance("paseo-thinking-translate", instanceB);
+    const providerB: ReasoningBodySlotProvider = {
+      id: "paseo-thinking-translate",
+      priority: 10,
+      instanceId: instanceB,
+      Component: () => null,
+    };
+    const controllerB = createContributionSyncController({
+      getValues: () => settings,
+      slotRegistry: legacyRegistry,
+      providerId: "paseo-thinking-translate",
+      instanceId: instanceB,
+      registerSlotProvider: () => legacyRegistry.registerProvider(providerB),
+      registerTransformer: () => () => {},
+      registerComposerItem: () => () => {},
+      nudge: () => {},
+    });
+    controllerB.sync();
+
+    // Both hosts must unregister from the legacy v1 registry and run isolated standalone transformers
+    assert.equal(
+      canUseSlotForInstance(legacyRegistry, {
+        providerId: "paseo-thinking-translate",
+        instanceId: instanceA,
+      }),
+      false,
+    );
+    assert.equal(legacyRegistry.getActiveProvider(), null);
+    assert.equal(controllerA.hasActiveTransformer(), true);
+    assert.equal(controllerB.hasActiveTransformer(), true);
+
+    // Host B unmounts -> Host A automatically re-registers slot provider and yields standalone transformer
+    controllerB.dispose();
+    untrackB();
+    assert.equal(
+      canUseSlotForInstance(legacyRegistry, {
+        providerId: "paseo-thinking-translate",
+        instanceId: instanceA,
+      }),
+      true,
+    );
+    assert.equal(legacyRegistry.getActiveProvider(), providerA);
+    assert.equal(controllerA.hasActiveTransformer(), false);
+
+    controllerA.dispose();
+    untrackA();
+    assert.equal(legacyRegistry.getActiveProvider(), null);
+    releaseLegacyVivid();
   });
 });
 

@@ -5,16 +5,15 @@ import type {
   translationLookupCacheRpc, translationTestConnectionRpc,
 } from "../shared/contracts.ts";
 import {
-  canonicalCredentialDestination, defaultBaseUrlForProvider,
-  defaultModelForProvider, isEnvVarApprovedForDestination, PROVIDER_PRESETS,
+  canonicalCredentialDestination, computeTranslationProfileFingerprint, defaultBaseUrlForProvider,
+  defaultModelForProvider, isEnvVarApprovedForDestination, isLocalEndpointUrl, PROVIDER_PRESETS, providerUsesContextHint,
   type ProviderKind, type TargetLanguage, type TranslationSettingsValues,
 } from "../shared/settings.ts";
-import { splitReasoningParagraphs } from "../shared/text.ts";
 import { makeCacheKey, TranslationCache } from "./cache.ts";
 import { CredentialStore } from "./credentials.ts";
 import { detectLanguage } from "./language-detect.ts";
 import { streamProvider, TranslationError, type ProviderRequest } from "./providers.ts";
-import { splitFencedCode, splitTextByBudget } from "./text.ts";
+import { splitTextByBudget, splitTranslationSource } from "./text.ts";
 
 const TEXT_LIMIT = 4000;
 const MAX_RETRIES = 2;
@@ -40,19 +39,9 @@ export function isApprovedSavedEnvVar(
       baseUrl: savedSettings.baseUrl,
       apiKeyEnvVar: savedSettings.apiKeyEnvVar,
       approvedDestination: savedSettings.apiKeyEnvVarDestination,
+      approvedEnvVarName: savedSettings.apiKeyEnvVarApprovedName,
     }),
   );
-}
-
-function isLocalLoopbackEndpoint(baseUrl: string): boolean {
-  try {
-    const url = new URL(baseUrl.trim());
-    return url.protocol === "http:" || url.protocol === "https:"
-      ? ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase())
-      : false;
-  } catch {
-    return false;
-  }
 }
 
 // React Native contributes older global AbortSignal types to the shared TypeScript project.
@@ -68,10 +57,15 @@ interface SharedTranslation {
   subscribers: Set<Subscriber>;
   text: string;
   finished: boolean;
+  cancelledBySettings?: true;
 }
 
 function cancelled(): TranslationError {
   return new TranslationError("aborted", "Translation was cancelled.");
+}
+
+function disabled(): TranslationError {
+  return new TranslationError("disabled", "Thinking translation is disabled.");
 }
 
 function failure(error: unknown, signal?: AbortSignal): Failure {
@@ -130,33 +124,16 @@ interface TranslationPiece {
 }
 
 function translationPieces(text: string): TranslationPiece[] {
-  if (text.length <= TEXT_LIMIT) return [{ text }];
-  const pieces: TranslationPiece[] = [];
-  let joined = "";
-  for (const paragraph of splitReasoningParagraphs(text).paragraphs) {
-    if (joined && joined.length + paragraph.length + 2 <= TEXT_LIMIT) {
-      joined += `\n\n${paragraph}`;
-      continue;
-    }
-    if (joined) pieces.push({ text: joined });
-    if (pieces.length) pieces.push({ text: "\n\n" });
-    joined = "";
-    if (paragraph.length <= TEXT_LIMIT) {
-      joined = paragraph;
-      continue;
-    }
-    for (const fragment of splitFencedCode(paragraph)) {
-      if (fragment.fenced) pieces.push(fragment);
-      else pieces.push(...splitTextByBudget(fragment.text, TEXT_LIMIT).map((part) => ({ text: part })));
-    }
-  }
-  if (joined) pieces.push({ text: joined });
-  return pieces;
+  return splitTranslationSource(text).flatMap((fragment): TranslationPiece[] =>
+    fragment.fenced || fragment.text.length <= TEXT_LIMIT
+      ? [fragment]
+      : splitTextByBudget(fragment.text, TEXT_LIMIT).map((part) => ({ text: part })),
+  );
 }
 
 interface Observer {
   start: (fromCache: boolean) => void;
-  receive: NonNullable<Subscriber["receive"]>;
+  receive?: Subscriber["receive"];
 }
 
 export class Translator {
@@ -164,28 +141,43 @@ export class Translator {
   readonly #cache: TranslationCache;
   readonly #fetch?: typeof fetch;
   readonly #semaphore: RequestSemaphore;
-  readonly #inFlight = new Map<string, SharedTranslation>();
+  readonly #inFlight = new Map<string | symbol, SharedTranslation>();
   readonly #active = new Set<Promise<unknown>>();
   readonly #lifetime = new AbortController();
   #settings: TranslationSettingsValues;
+  #settingsReady: boolean;
   #disposal: Promise<void> | undefined;
 
-  constructor({ settings, cache, credentials, fetch: fetcher }: {
+  constructor({ settings, settingsReady = true, cache, credentials, fetch: fetcher }: {
     settings: TranslationSettingsValues;
+    settingsReady?: boolean;
     cache: TranslationCache;
     credentials: CredentialStore;
     fetch?: typeof fetch;
   }) {
     this.#settings = settings;
+    this.#settingsReady = settingsReady;
     this.#cache = cache;
     this.#credentials = credentials;
     this.#fetch = fetcher;
     this.#semaphore = new RequestSemaphore(settings.maxConcurrency);
   }
 
-  updateSettings(settings: TranslationSettingsValues): void {
+  updateSettings(settings: TranslationSettingsValues, settingsReady = true): void {
     this.#settings = settings;
+    this.#settingsReady = settingsReady;
+    if (!settings.enabled || !settingsReady) {
+      for (const job of this.#inFlight.values()) {
+        job.cancelledBySettings = true;
+        job.controller.abort();
+      }
+      this.#inFlight.clear();
+    }
     this.#semaphore.update(settings.maxConcurrency);
+  }
+
+  #ensureEnabled(): void {
+    if (!this.#settings.enabled || !this.#settingsReady) throw disabled();
   }
 
   async streamTranslate(input: TranslationRequestInput, { push, signal }: {
@@ -202,7 +194,7 @@ export class Translator {
     };
     const result = await this.#translate(input, subscriberSignal, {
       start: (fromCache) => send({ type: "started", fromCache }),
-      receive: (delta, fullText) => send({ type: "delta", delta, fullText }),
+      receive: input.streamDeltas === false ? undefined : (delta, fullText) => send({ type: "delta", delta, fullText }),
     });
     if (result.ok) {
       const { ok: _ok, ...done } = result;
@@ -229,15 +221,18 @@ export class Translator {
   async #translate(input: TranslationRequestInput, signal?: AbortSignal, observer?: Observer): Promise<TranslationTranslateOutput> {
     try {
       if (this.#lifetime.signal.aborted || signal?.aborted) throw cancelled();
+      this.#ensureEnabled();
       const started = performance.now();
       const settings = this.#settings;
-      const text = input.text.trim();
+      const text = input.text;
       const targetLanguage = input.targetLanguage ?? settings.targetLanguage;
-      const detection = detectLanguage(text);
+      const detection = detectLanguage(text.trim());
       const detectedLanguage = detection === "none" || detection === "unknown" ? undefined : detection;
       const skipReason = detection === "none" ? "empty" : settings.skipSameLanguage && detection === targetLanguage ? "same_language" : undefined;
-      const success = (data: Pick<Success, "translatedText" | "skipped" | "fromCache" | "detectedLanguage" | "skipReason">): Success => ({
-        ok: true, provider: settings.provider, model: settings.model, latencyMs: performance.now() - started, ...data,
+      const configFingerprint = computeTranslationProfileFingerprint(settings);
+      const success = (data: Pick<Success, "translatedText" | "skipped" | "fromCache" | "detectedLanguage" | "skipReason">, complete = true): Success => ({
+        ok: true, provider: settings.provider, model: settings.model, latencyMs: performance.now() - started,
+        configFingerprint, complete, ...data,
       });
       if (skipReason) {
         observer?.start(false);
@@ -245,11 +240,16 @@ export class Translator {
       }
 
       const key = makeCacheKey({ ...settings, text, targetLanguage, contextHint: input.contextHint });
-      let job = this.#inFlight.get(key);
+      const inFlightKey = input.forceRefresh ? Symbol() : JSON.stringify([
+        key, configFingerprint, this.#credentials.getRevision(), settings.apiKeyEnvVar,
+        settings.apiKeyEnvVarDestination, settings.apiKeyEnvVarApprovedName,
+      ]);
+      let job = this.#inFlight.get(inFlightKey);
       if (!job && settings.cacheEnabled && !input.forceRefresh) {
         const cached = await this.#cache.get(key);
         if (this.#lifetime.signal.aborted || signal?.aborted) throw cancelled();
-        job = this.#inFlight.get(key);
+        this.#ensureEnabled();
+        job = this.#inFlight.get(inFlightKey);
         if (!job && cached) {
           observer?.start(true);
           return success({ ...cached, fromCache: true });
@@ -259,31 +259,32 @@ export class Translator {
       observer?.start(false);
       if (!job) {
         const shared: SharedTranslation = { controller: new AbortController(), subscribers: new Set(), text: "", finished: false };
-        this.#inFlight.set(key, shared);
+        this.#inFlight.set(inFlightKey, shared);
         this.#track(Promise.resolve().then(async () => {
           let result: TranslationTranslateOutput;
           try {
-            await this.#run(shared, text, targetLanguage, settings, input.contextHint);
+            const complete = await this.#run(shared, text, targetLanguage, settings, input.contextHint);
             const entry = { translatedText: shared.text, skipped: false, detectedLanguage };
             if (shared.controller.signal.aborted) throw cancelled();
-            if (settings.cacheEnabled) await this.#cache.set(key, entry);
-            result = success({ ...entry, fromCache: false });
+            if (complete && settings.cacheEnabled) await this.#cache.set(key, entry);
+            if (shared.controller.signal.aborted) throw cancelled();
+            result = success({ ...entry, fromCache: false }, complete);
           } catch (error) {
-            result = failure(error, shared.controller.signal);
+            result = shared.cancelledBySettings ? failure(disabled()) : failure(error, shared.controller.signal);
           }
           shared.finished = true;
-          this.#forget(key, shared);
+          this.#forget(inFlightKey, shared);
           for (const subscriber of shared.subscribers) subscriber.finish(result);
         }));
         job = shared;
       }
-      return this.#subscribe(key, job, signal, observer?.receive);
+      return this.#subscribe(inFlightKey, job, signal, observer?.receive);
     } catch (error) {
       return failure(error, signal);
     }
   }
 
-  #forget(key: string, shared: SharedTranslation): void {
+  #forget(key: string | symbol, shared: SharedTranslation): void {
     if (this.#inFlight.get(key) === shared) this.#inFlight.delete(key);
   }
 
@@ -293,7 +294,7 @@ export class Translator {
     return promise;
   }
 
-  #subscribe(key: string, job: SharedTranslation, signal?: AbortSignal, receive?: Subscriber["receive"]): Promise<TranslationTranslateOutput> {
+  #subscribe(key: string | symbol, job: SharedTranslation, signal?: AbortSignal, receive?: Subscriber["receive"]): Promise<TranslationTranslateOutput> {
     return new Promise((resolve) => {
       const abort = () => subscriber.finish(failure(cancelled()));
       const subscriber: Subscriber = {
@@ -325,7 +326,7 @@ export class Translator {
     if (provider === "google-free") return null;
     try {
       const apiKey = this.#credentials.resolveApiKey({ destination, apiKeyEnvVar, allowEnv });
-      if (apiKey || !destination || (provider === "openai-compatible" && isLocalLoopbackEndpoint(baseUrl))) return apiKey;
+      if (apiKey || !destination || (provider === "openai-compatible" && isLocalEndpointUrl(baseUrl))) return apiKey;
       throw new TranslationError(
         "not_configured",
         allowEnv
@@ -338,7 +339,7 @@ export class Translator {
     }
   }
 
-  async #run(shared: SharedTranslation, text: string, targetLanguage: TargetLanguage, settings: TranslationSettingsValues, contextHint?: string): Promise<void> {
+  async #run(shared: SharedTranslation, text: string, targetLanguage: TargetLanguage, settings: TranslationSettingsValues, contextHint?: string): Promise<boolean> {
     const signal = NodeAbortSignal.any([shared.controller.signal, this.#lifetime.signal]);
     if (signal.aborted) throw cancelled();
     const destination = canonicalCredentialDestination(settings.provider, settings.baseUrl);
@@ -350,6 +351,7 @@ export class Translator {
       shared.text += delta;
       for (const subscriber of shared.subscribers) subscriber.receive?.(delta, shared.text);
     };
+    let allPiecesComplete = true;
     for (const piece of translationPieces(text)) {
       const trimmed = piece.text.trim();
       if (!trimmed || piece.fenced) {
@@ -360,32 +362,41 @@ export class Translator {
       let prefix = piece.text.slice(0, offset);
       const request = { ...settings, text: trimmed, targetLanguage, apiKey, contextHint, signal };
       for (let retries = 0; ; retries += 1) {
+        let attemptEmitted = false;
         try {
-          await this.#request(request, settings.timeoutMs, (delta) => {
+          const complete = await this.#request(request, settings.timeoutMs, (delta) => {
             emit(prefix + delta);
+            attemptEmitted = true;
             prefix = "";
           });
+          allPiecesComplete &&= complete;
           break;
         } catch (error) {
-          if (!(error instanceof TranslationError) || !error.retryable || shared.text || retries >= MAX_RETRIES) throw error;
-          await delay(250 * 2 ** retries + Math.floor(Math.random() * 100), undefined, { signal });
+          if (!(error instanceof TranslationError) || !error.retryable || attemptEmitted || retries >= MAX_RETRIES) throw error;
+          await delay(error.retryAfterMs ?? (250 * 2 ** retries + Math.floor(Math.random() * 100)), undefined, { signal });
         }
       }
       emit(piece.text.slice(offset + trimmed.length));
     }
+    return allPiecesComplete;
   }
 
-  async #request(request: ProviderRequest, timeoutMs: number, emit: (delta: string) => void): Promise<void> {
+  async #request(request: ProviderRequest, timeoutMs: number, emit: (delta: string) => void, requiresEnabled = true): Promise<boolean> {
     const release = await this.#semaphore.acquire(request.signal);
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), timeoutMs);
     const signal = NodeAbortSignal.any([deadline.signal, request.signal]);
     try {
-      for await (const delta of streamProvider({ ...request, signal }, this.#fetch)) {
+      if (requiresEnabled) this.#ensureEnabled();
+      let complete = false;
+      for await (const delta of streamProvider({
+        ...request, signal, onCompleteStatus: (status) => { complete = status; },
+      }, this.#fetch)) {
         if (signal.aborted) throw cancelled();
         emit(delta);
       }
       if (signal.aborted) throw cancelled();
+      return complete;
     } catch (error) {
       if (request.signal.aborted) throw cancelled();
       if (deadline.signal.aborted) throw new TranslationError("timeout", "The translation request timed out.", true);
@@ -402,13 +413,17 @@ export class Translator {
     contextHints?: readonly (string | null | undefined)[],
   ): Promise<CacheLookupResults> {
     const settings = this.#settings;
-    if (!settings.cacheEnabled) return texts.map(() => ({ hit: false }));
-
     return Promise.all(texts.map(async (text, index) => {
-      const contextHint = contextHints?.[index] ?? undefined;
+      const detection = detectLanguage(text.trim());
+      if (detection === "none") return { hit: true, translatedText: text, skipped: true, skipReason: "empty" };
+      if (settings.skipSameLanguage && detection === targetLanguage) {
+        return { hit: true, translatedText: text, skipped: true, skipReason: "same_language", detectedLanguage: detection };
+      }
+      if (!settings.cacheEnabled) return { hit: false };
+      const contextHint = providerUsesContextHint(settings.provider, settings.model) ? contextHints?.[index] || undefined : undefined;
       let entry = await this.#cache.get(makeCacheKey({ ...settings, text, targetLanguage, contextHint }));
       if (!entry && contextHint) {
-        entry = await this.#cache.get(makeCacheKey({ ...settings, text, targetLanguage }));
+        entry = await this.#cache.get(makeCacheKey({ ...settings, text, targetLanguage }), { recordStats: false });
       }
       return entry ? { hit: true, ...entry } as const : { hit: false } as const;
     }));
@@ -430,18 +445,14 @@ export class Translator {
     const apiKeyEnvVar = overrides.apiKeyEnvVar ?? (changed ? defaultEnv : settings.apiKeyEnvVar);
     const targetDestination = canonicalCredentialDestination(provider, baseUrl);
     const savedDestination = canonicalCredentialDestination(settings.provider, settings.baseUrl);
-    const savedDestinationMatches = targetDestination !== null && targetDestination === savedDestination;
+    const savedDestinationMatches = this.#settingsReady && targetDestination !== null && targetDestination === savedDestination;
     const allowEnv = savedDestinationMatches && isApprovedSavedEnvVar(settings, provider, baseUrl, apiKeyEnvVar);
     const sampleInput = "I will check the configuration and verify the result.";
     let sampleOutput = "";
     try {
       const explicitKey = overrides.apiKey?.trim() || null;
-      let apiKey: string | null;
-      if (provider === "google-free") {
-        apiKey = null;
-      } else if (explicitKey) {
-        apiKey = explicitKey;
-      } else {
+      let apiKey = provider === "google-free" ? null : explicitKey;
+      if (provider !== "google-free" && !apiKey && savedDestinationMatches) {
         try {
           apiKey = this.#credentials.resolveApiKey({ destination: targetDestination, apiKeyEnvVar, allowEnv });
         } catch {
@@ -450,7 +461,7 @@ export class Translator {
       }
       if (
         provider !== "google-free" && !apiKey && targetDestination &&
-        !(provider === "openai-compatible" && isLocalLoopbackEndpoint(baseUrl))
+        !(provider === "openai-compatible" && isLocalEndpointUrl(baseUrl))
       ) {
         throw new TranslationError(
           "not_configured",
@@ -462,7 +473,7 @@ export class Translator {
       await this.#request({
         provider, baseUrl, model, apiKey, text: sampleInput,
         targetLanguage: overrides.targetLanguage ?? settings.targetLanguage, customPrompt: "", signal: this.#lifetime.signal,
-      }, overrides.timeoutMs ?? settings.timeoutMs, (delta) => { sampleOutput += delta; });
+      }, overrides.timeoutMs ?? settings.timeoutMs, (delta) => { sampleOutput += delta; }, false);
       return { ok: true, provider, model, latencyMs: performance.now() - start, sampleInput, sampleOutput };
     } catch (error) {
       const { code, message, statusCode } = failure(error, this.#lifetime.signal);

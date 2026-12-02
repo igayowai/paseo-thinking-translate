@@ -5,7 +5,16 @@ export interface SplitParagraphsResult {
   readonly trailingBreak: boolean;
 }
 
-const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+export const FENCE_RE = /^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})([^\r\n]*)/;
+
+export function nextMarkdownFence(line: string, fence: string | undefined): string | undefined {
+  const marker = FENCE_RE.exec(line);
+  if (!marker) return fence;
+  if (!fence) return marker[1];
+  return marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()
+    ? undefined
+    : fence;
+}
 
 /**
  * Splits reasoning text into paragraph blocks while keeping fenced code blocks intact.
@@ -20,12 +29,13 @@ export function splitReasoningParagraphs(rawText: string): SplitParagraphsResult
   const lines = normalized.split("\n");
   const paragraphs: string[] = [];
   let buffer: string[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-  let trailingBreak = false;
+  let fence: string | undefined;
 
   const flush = () => {
-    const joined = buffer.join("\n").trim();
+    const indented = buffer.every((line) => !line.trim() || /^(?: {4}|\t)/.test(line));
+    const joined = indented
+      ? buffer.map((line) => line.trimEnd()).join("\n").replace(/^\n+|\n+$/g, "")
+      : buffer.join("\n").trim();
     if (joined.length > 0) {
       paragraphs.push(joined);
     }
@@ -33,39 +43,20 @@ export function splitReasoningParagraphs(rawText: string): SplitParagraphsResult
   };
 
   for (const line of lines) {
-    const fenceMatch = FENCE_RE.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const char = marker[0] as "`" | "~";
-      if (fenceChar === null) {
-        fenceChar = char;
-        fenceLen = marker.length;
-      } else if (fenceChar === char && marker.length >= fenceLen && line.trim() === marker) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
-      buffer.push(line);
-      trailingBreak = false;
-      continue;
-    }
-
-    if (fenceChar === null && line.trim() === "") {
-      if (buffer.length > 0) {
-        flush();
-        trailingBreak = true;
-      }
+    fence = nextMarkdownFence(line, fence);
+    if (!fence && line.trim() === "") {
+      if (buffer.length > 0) flush();
       continue;
     }
 
     buffer.push(line);
-    trailingBreak = false;
   }
 
   if (buffer.length > 0) {
     flush();
   }
 
-  return { paragraphs, trailingBreak };
+  return { paragraphs, trailingBreak: !fence && /\n[ \t]*\n[ \t]*$/.test(normalized) };
 }
 
 /**
@@ -118,36 +109,19 @@ export function normalizeReasoningMarkdown(rawText: string): string {
 
   const lines = normalized.split("\n");
   const out: string[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
+  let fence: string | undefined;
 
   for (const line of lines) {
-    const fenceMatch = FENCE_RE.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const char = marker[0] as "`" | "~";
-      if (fenceChar === null) {
-        fenceChar = char;
-        fenceLen = marker.length;
-      } else if (fenceChar === char && marker.length >= fenceLen && line.trim() === marker) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
+    const insideFence = Boolean(fence);
+    fence = nextMarkdownFence(line, fence);
+    if (insideFence || fence) {
       out.push(line);
       continue;
     }
 
-    if (fenceChar !== null) {
-      out.push(line);
-      continue;
-    }
-
-    // Repair CommonMark CJK bold right-flanking edge case:
-    // e.g. "**说明（补充）**后续" -> "**说明（补充）** 后续"
-    const fixed = line.replace(
-      /(\*\*[^*\n]*[）)】」』》〉。，、：；！？"']\*\*)([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}A-Za-z0-9])/gu,
-      "$1 $2",
-    );
+    const fixed = line
+      .replace(/([\p{L}\p{N}])(\*\*)(?=[（(\[【「『《〈"“'‘][^*\n]*\*\*)/gu, "$1 $2")
+      .replace(/(\*\*[^*\n]*[）)】」』》〉。，、：；！？"'”’]\*\*)([\p{L}\p{N}])/gu, "$1 $2");
     out.push(fixed);
   }
 
@@ -165,30 +139,11 @@ export function collapseStrayParagraphBreaks(rawText: string): string {
 
   const lines = normalized.split("\n");
   const out: string[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
+  let fence: string | undefined;
 
   for (const line of lines) {
-    const fenceMatch = FENCE_RE.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const char = marker[0] as "`" | "~";
-      if (fenceChar === null) {
-        fenceChar = char;
-        fenceLen = marker.length;
-      } else if (fenceChar === char && marker.length >= fenceLen && line.trim() === marker) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
-      out.push(line);
-      continue;
-    }
-
-    if (fenceChar === null && line.trim() === "") {
-      continue;
-    }
-
-    out.push(line);
+    fence = nextMarkdownFence(line, fence);
+    if (fence || line.trim()) out.push(line);
   }
 
   return out.join("\n").trim();

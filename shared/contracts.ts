@@ -14,6 +14,7 @@ export type ThinkingTranslateItemData = z.output<typeof thinkingTranslateItemSch
 
 export const TranslationErrorCodeSchema = z.enum([
   "not_configured",
+  "disabled",
   "auth_failed",
   "rate_limited",
   "network_error",
@@ -33,6 +34,7 @@ export const translationRequestInputSchema = z.object({
   forceRefresh: z.boolean().optional(),
   contextHint: z.string().max(1000).optional(),
   segmentKey: z.string().max(128).optional(),
+  streamDeltas: z.boolean().optional(),
 });
 export type TranslationRequestInput = z.infer<typeof translationRequestInputSchema>;
 
@@ -56,6 +58,8 @@ export const translationStreamEventSchema = z.discriminatedUnion("type", [
     latencyMs: z.number().nonnegative(),
     provider: ProviderKindSchema,
     model: z.string(),
+    configFingerprint: z.string().optional(),
+    complete: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("error"),
@@ -84,6 +88,8 @@ export const translationTranslateOutputSchema = z.discriminatedUnion("ok", [
     latencyMs: z.number().nonnegative(),
     provider: ProviderKindSchema,
     model: z.string(),
+    configFingerprint: z.string().optional(),
+    complete: z.boolean().optional(),
   }),
   z.object({
     ok: z.literal(false),
@@ -107,6 +113,7 @@ export const cacheLookupItemSchema = z.discriminatedUnion("hit", [
     translatedText: z.string(),
     skipped: z.boolean(),
     detectedLanguage: z.string().optional(),
+    skipReason: TranslationSkipReasonSchema.optional(),
   }),
   z.object({
     hit: z.literal(false),
@@ -170,6 +177,7 @@ export const CredentialStatusSchema = z.object({
   envVarPresent: z.boolean(),
   envVarApproved: z.boolean(),
   effectiveSource: z.enum(["stored", "env", "none"]),
+  keyRequired: z.boolean().optional(),
 });
 export type CredentialStatus = z.infer<typeof CredentialStatusSchema>;
 

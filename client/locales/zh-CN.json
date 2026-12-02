@@ -9,6 +9,7 @@
     "resetLabel": "恢复默认设置",
     "savedToast": "思考翻译设置已保存",
     "saveFailedToast": "保存设置失败：{{error}}",
+    "saveFailedFallback": "请稍后重试。",
     "discardedToast": "已放弃未保存的服务商修改",
     "sections": {
       "general": "常规与翻译行为",
@@ -72,6 +73,7 @@
       "baseUrlLabel": "Base URL",
       "baseUrlHint": "翻译服务接口地址。",
       "baseUrlPlaceholder": "https://api.openai.com/v1",
+      "baseUrlInvalid": "请输入有效的 http(s) Base URL，且不要包含内嵌账号密码。",
       "modelLabel": "模型名称",
       "modelHint": "用于执行翻译的模型 ID。",
       "modelPlaceholder": "gpt-4.1-mini",
@@ -144,6 +146,7 @@
     "viewBilingual": "双语",
     "viewOriginal": "原文",
     "translateAction": "翻译",
+    "translateRemainingAction": "翻译剩余",
     "copyAction": "复制",
     "expandA11y": "展开思考卡片",
     "collapseA11y": "折叠思考卡片",

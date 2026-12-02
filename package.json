@@ -29,7 +29,7 @@
     "assets/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.server.json --noEmit",
     "test": "node --test server/__tests__/*.test.ts client/__tests__/*.test.ts",
     "test:server": "node --test server/__tests__/*.test.ts",
     "test:client": "node --test client/__tests__/*.test.ts"
