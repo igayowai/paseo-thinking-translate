@@ -86,4 +86,18 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(zhCN.has(requiredKey), `Missing key in zh-CN.json: ${requiredKey}`);
     }
   });
+
+  it("includes partial failure banner title and retry-failed action keys with matching count placeholder", () => {
+    for (const requiredKey of ["card.partialErrorTitle", "card.retryFailedAction"]) {
+      const enVal = en.get(requiredKey);
+      const zhVal = zhCN.get(requiredKey);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing/empty en.json key: ${requiredKey}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing/empty zh-CN.json key: ${requiredKey}`);
+    }
+
+    assert.deepEqual(extractPlaceholders(en.get("card.partialErrorTitle") ?? ""), ["count"]);
+    assert.deepEqual(extractPlaceholders(zhCN.get("card.partialErrorTitle") ?? ""), ["count"]);
+    assert.deepEqual(extractPlaceholders(en.get("card.retryFailedAction") ?? ""), []);
+    assert.deepEqual(extractPlaceholders(zhCN.get("card.retryFailedAction") ?? ""), []);
+  });
 });

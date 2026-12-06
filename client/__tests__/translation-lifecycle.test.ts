@@ -24,9 +24,11 @@ import {
   buildParagraphCacheKey,
   buildProviderDraft,
   ClientTranslationCache,
+  computeClientAutoRetryDelay,
   computeProfileFingerprint,
   createCardSegmentOverlay,
   extractCacheProfile,
+  MAX_CLIENT_AUTO_RETRIES,
   MAX_SERVER_TEXT_CHARS,
   planIncrementalTranslation,
   planRetryAction,
@@ -696,5 +698,305 @@ describe("vivid-compat failed fetch retryability and bounded 30-agent LRU evicti
     assert.equal(store.shouldYieldToVividFold("Folded text for agent-0"), false);
 
     store.dispose();
+  });
+});
+
+describe("multi-paragraph auto-retry, sibling wake-up, and streaming partial failure surfacing", () => {
+  it("wakes waiting P0/P1 retries immediately on P2 success while keeping retry budgets intact", () => {
+    const sharedCache = new ClientTranslationCache(64);
+    const cardResults = new Map<string, CachedSegmentResult>();
+    const overlay = createCardSegmentOverlay(cardResults, sharedCache, true);
+    const fp = computeProfileFingerprint(extractCacheProfile(DEFAULT_TRANSLATION_SETTINGS));
+
+    const rawText = [
+      "Paragraph 0 initial analysis.",
+      "Paragraph 1 checking imports.",
+      "Paragraph 2 inspecting state.",
+      "Paragraph 3 still streaming",
+    ].join("\n\n");
+
+    const inFlight = new Set<string>();
+    const failedKeys = new Set<string>();
+    const autoRetryCount = new Map<string, number>();
+    const pendingAutoRetryKeys = new Set<string>();
+    const cancelledTimers: string[] = [];
+    const scheduledTimers = new Map<string, number>();
+    let currentError: { code: "upstream_error"; message: string; retryable: boolean } | null = null;
+
+    const getPlan = () =>
+      planIncrementalTranslation({
+        rawText,
+        phase: "streaming",
+        profileFingerprint: fp,
+        cache: overlay,
+        lastRequestedActiveLength: 0,
+        mode: "auto",
+        manualRequested: false,
+        streamWhileThinking: true,
+        streamStyle: "paragraph",
+        isExpanded: true,
+      });
+
+    // Wave 1 dispatches P0, P1, P2 concurrently
+    const plan1 = getPlan();
+    assert.deepEqual(plan1.completed.length, 3);
+    const wave1 = selectParagraphsToDispatch({
+      missingIndices: plan1.missingCompletedIndices,
+      completedKeys: plan1.completedKeys,
+      inFlightKeys: inFlight,
+      failedKeys,
+      maxInFlight: 3,
+    });
+    assert.deepEqual(wave1, [0, 1, 2]);
+    for (const idx of wave1) inFlight.add(plan1.completedKeys[idx]);
+
+    const [k0, k1, k2] = plan1.completedKeys;
+
+    const handleTransientError = (key: string) => {
+      inFlight.delete(key);
+      failedKeys.add(key);
+      const attempt = autoRetryCount.get(key) ?? 0;
+      const delayMs = computeClientAutoRetryDelay({
+        attempt,
+        code: "upstream_error",
+        retryable: true,
+      });
+      if (delayMs !== null) {
+        autoRetryCount.set(key, attempt + 1);
+        pendingAutoRetryKeys.add(key);
+        scheduledTimers.set(key, delayMs);
+        return;
+      }
+      pendingAutoRetryKeys.delete(key);
+      currentError = {
+        code: "upstream_error",
+        message: "Translation stream closed unexpectedly.",
+        retryable: true,
+      };
+    };
+
+    // P0 and P1 suffer transient 5G stream closures -> paused in backoff without surfacing terminal error
+    handleTransientError(k0);
+    handleTransientError(k1);
+    assert.equal(scheduledTimers.get(k0), 600);
+    assert.equal(scheduledTimers.get(k1), 600);
+    assert.equal(autoRetryCount.get(k0), 1);
+    assert.equal(autoRetryCount.get(k1), 1);
+    assert.equal(currentError, null);
+
+    // Terminal failedCount excludes keys waiting in pendingAutoRetryKeys
+    const terminalFailedWhileWaiting = plan1.completedKeys.filter(
+      (k) => failedKeys.has(k) && !pendingAutoRetryKeys.has(k),
+    ).length;
+    assert.equal(terminalFailedWhileWaiting, 0);
+
+    // P2 succeeds -> immediately wakes P0 and P1 without waiting for 600ms timers,
+    // preserving autoRetryCount = 1 for both keys
+    inFlight.delete(k2);
+    overlay.set(k2, { translatedText: "第 2 段译文。", skipped: false, fromCache: false });
+    for (const pendingKey of [...pendingAutoRetryKeys]) {
+      if (scheduledTimers.has(pendingKey)) {
+        scheduledTimers.delete(pendingKey);
+        cancelledTimers.push(pendingKey);
+      }
+      pendingAutoRetryKeys.delete(pendingKey);
+      failedKeys.delete(pendingKey);
+    }
+
+    assert.deepEqual(cancelledTimers, [k0, k1]);
+    assert.equal(autoRetryCount.get(k0), 1);
+    assert.equal(autoRetryCount.get(k1), 1);
+
+    // Re-dispatch immediately selects P0 and P1 in ascending priority order
+    const plan2 = getPlan();
+    const wave2 = selectParagraphsToDispatch({
+      missingIndices: plan2.missingCompletedIndices,
+      completedKeys: plan2.completedKeys,
+      inFlightKeys: inFlight,
+      failedKeys,
+      maxInFlight: 3,
+    });
+    assert.deepEqual(wave2, [0, 1]);
+
+    // P0 and P1 succeed on auto-retry -> retry counters cleared, all 3 translated in order
+    overlay.set(k0, { translatedText: "第 0 段译文。", skipped: false, fromCache: false });
+    overlay.set(k1, { translatedText: "第 1 段译文。", skipped: false, fromCache: false });
+    autoRetryCount.delete(k0);
+    autoRetryCount.delete(k1);
+
+    const assembled = assembleDisplayTranslation({
+      completed: plan2.completed,
+      active: plan2.active,
+      completedKeys: plan2.completedKeys,
+      activeKey: plan2.activeKey,
+      cache: overlay,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "",
+    });
+    assert.equal(
+      assembled.text,
+      "第 0 段译文。\n\n第 1 段译文。\n\n第 2 段译文。\n\nParagraph 3 still streaming",
+    );
+  });
+
+  it("caps auto-retries at MAX_CLIENT_AUTO_RETRIES, exposes streaming partial failure to UI, and supports partial retry of only P0/P1", () => {
+    const sharedCache = new ClientTranslationCache(64);
+    const cardResults = new Map<string, CachedSegmentResult>();
+    const overlay = createCardSegmentOverlay(cardResults, sharedCache, true);
+    const fp = computeProfileFingerprint(extractCacheProfile(DEFAULT_TRANSLATION_SETTINGS));
+
+    const rawText = [
+      "Paragraph 0 fails permanently.",
+      "Paragraph 1 fails permanently.",
+      "Paragraph 2 succeeds.",
+      "Paragraph 3 succeeds.",
+      "Paragraph 4 still streaming",
+    ].join("\n\n");
+
+    const plan = planIncrementalTranslation({
+      rawText,
+      phase: "streaming",
+      profileFingerprint: fp,
+      cache: overlay,
+      lastRequestedActiveLength: 0,
+      mode: "auto",
+      manualRequested: false,
+      streamWhileThinking: true,
+      streamStyle: "paragraph",
+      isExpanded: true,
+    });
+    const [k0, k1, k2, k3] = plan.completedKeys;
+
+    const inFlight = new Set<string>();
+    const failedKeys = new Set<string>();
+    const autoRetryCount = new Map<string, number>();
+    const pendingAutoRetryKeys = new Set<string>();
+    const dispatchCounts = new Map<string, number>();
+    let error: { code: "network_error"; message: string; retryable: boolean } | null = null;
+
+    const dispatchAvailable = () => {
+      const missing = plan.completedKeys
+        .map((k, idx) => (overlay.has(k) ? -1 : idx))
+        .filter((idx) => idx >= 0);
+      const next = selectParagraphsToDispatch({
+        missingIndices: missing,
+        completedKeys: plan.completedKeys,
+        inFlightKeys: inFlight,
+        failedKeys,
+        maxInFlight: 3,
+      });
+      for (const idx of next) {
+        const key = plan.completedKeys[idx];
+        inFlight.add(key);
+        dispatchCounts.set(key, (dispatchCounts.get(key) ?? 0) + 1);
+      }
+      return next;
+    };
+
+    const failSegment = (key: string) => {
+      inFlight.delete(key);
+      failedKeys.add(key);
+      const attempt = autoRetryCount.get(key) ?? 0;
+      const delayMs = computeClientAutoRetryDelay({
+        attempt,
+        code: "network_error",
+        retryable: true,
+      });
+      if (delayMs !== null) {
+        autoRetryCount.set(key, attempt + 1);
+        pendingAutoRetryKeys.add(key);
+        return delayMs;
+      }
+      pendingAutoRetryKeys.delete(key);
+      error = { code: "network_error", message: "Connection reset", retryable: true };
+      return null;
+    };
+
+    const succeedSegment = (key: string, translatedText: string) => {
+      inFlight.delete(key);
+      failedKeys.delete(key);
+      pendingAutoRetryKeys.delete(key);
+      autoRetryCount.delete(key);
+      overlay.set(key, { translatedText, skipped: false, fromCache: false });
+
+      // Wake pending retries while preserving autoRetryCount
+      for (const pendingKey of [...pendingAutoRetryKeys]) {
+        pendingAutoRetryKeys.delete(pendingKey);
+        failedKeys.delete(pendingKey);
+      }
+      const hasTerminal = [...failedKeys].some((fk) => !pendingAutoRetryKeys.has(fk));
+      if (!hasTerminal) {
+        error = null;
+      }
+    };
+
+    // Wave 1: dispatch [0, 1, 2]; P0 & P1 fail (attempt 0 -> 600ms)
+    assert.deepEqual(dispatchAvailable(), [0, 1, 2]);
+    assert.equal(failSegment(k0), 600);
+    assert.equal(failSegment(k1), 600);
+    // Freed slots dispatch P3
+    assert.deepEqual(dispatchAvailable(), [3]);
+
+    // P2 succeeds -> wakes P0 & P1 immediately (retry #1)
+    succeedSegment(k2, "第 2 段译文。");
+    assert.deepEqual(dispatchAvailable(), [0, 1]);
+    assert.equal(failSegment(k0), 1800);
+    assert.equal(failSegment(k1), 1800);
+
+    // P3 succeeds -> wakes P0 & P1 immediately (retry #2, final auto-retry!)
+    succeedSegment(k3, "第 3 段译文。");
+    assert.deepEqual(dispatchAvailable(), [0, 1]);
+
+    // Attempt 2 fails -> auto-retry exhausted (returns null), transitions to terminal failure!
+    assert.equal(failSegment(k0), null);
+    assert.equal(failSegment(k1), null);
+
+    // Verify bounded dispatches: 1 initial + MAX_CLIENT_AUTO_RETRIES (2) = 3, zero further dispatches
+    assert.equal(dispatchCounts.get(k0), 1 + MAX_CLIENT_AUTO_RETRIES);
+    assert.equal(dispatchCounts.get(k1), 1 + MAX_CLIENT_AUTO_RETRIES);
+    assert.deepEqual(dispatchAvailable(), []);
+
+    // Even while phase === "streaming" (status === "streaming"), UI banner condition surfaces partial failure
+    const failedCount = plan.completedKeys.filter(
+      (k) => !overlay.has(k) && failedKeys.has(k) && !pendingAutoRetryKeys.has(k),
+    ).length;
+    const assembled = assembleDisplayTranslation({
+      completed: plan.completed,
+      active: plan.active,
+      completedKeys: plan.completedKeys,
+      activeKey: plan.activeKey,
+      cache: overlay,
+      liveCompletedByKey: new Map(),
+      liveActiveText: "",
+      activeFallbackText: "",
+    });
+    const status = "streaming" as "streaming" | "error";
+    const showErrorBanner = Boolean(error && (status === "error" || failedCount > 0));
+    const isPartialFailure = failedCount > 0 && assembled.hasAnyTranslation;
+
+    assert.equal(failedCount, 2);
+    assert.notEqual(error, null);
+    assert.equal(showErrorBanner, true);
+    assert.equal(isPartialFailure, true);
+
+    // Manual retry via planRetryAction targets ONLY P0 and P1, preserving P2 and P3
+    const retryPlan = planRetryAction({
+      completedKeys: plan.completedKeys,
+      cache: overlay,
+      failedKeys,
+    });
+    assert.equal(retryPlan.mode, "partial");
+    assert.deepEqual(retryPlan.retryKeys, [k0, k1]);
+
+    for (const retryKey of retryPlan.retryKeys) {
+      autoRetryCount.delete(retryKey);
+      pendingAutoRetryKeys.delete(retryKey);
+      failedKeys.delete(retryKey);
+    }
+    error = null;
+    assert.deepEqual(dispatchAvailable(), [0, 1]);
+    assert.equal(overlay.get(k2)?.translatedText, "第 2 段译文。");
+    assert.equal(overlay.get(k3)?.translatedText, "第 3 段译文。");
   });
 });

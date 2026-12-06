@@ -289,6 +289,11 @@ export function ThinkingCard({
   const needsSettingsLink =
     translation.error?.code === "not_configured" || translation.error?.code === "auth_failed";
 
+  const isPartialFailure = translation.failedCount > 0 && translation.hasTranslation;
+  const showErrorBanner = Boolean(
+    translation.error && (translation.status === "error" || translation.failedCount > 0),
+  );
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -611,12 +616,14 @@ export function ThinkingCard({
       </View>
 
       <View style={styles.body}>
-        {translation.status === "error" && translation.error ? (
+        {showErrorBanner && translation.error ? (
           <View style={styles.errorBanner} accessibilityRole="alert">
             <View style={styles.errorHeaderRow}>
               <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
               <Text style={styles.errorTitle}>
-                {resolveErrorSummary(translation.error.code, t)}
+                {isPartialFailure
+                  ? t("card.partialErrorTitle", { count: translation.failedCount })
+                  : resolveErrorSummary(translation.error.code, t)}
               </Text>
             </View>
             {translation.error.message ? (
@@ -628,7 +635,9 @@ export function ThinkingCard({
                 onPress={translation.retry}
                 style={styles.errorActionBtn}
               >
-                <Text style={styles.errorActionText}>{t("card.retryAction")}</Text>
+                <Text style={styles.errorActionText}>
+                  {isPartialFailure ? t("card.retryFailedAction") : t("card.retryAction")}
+                </Text>
               </Pressable>
               {needsSettingsLink ? (
                 <Pressable

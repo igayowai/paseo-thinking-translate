@@ -15,11 +15,13 @@ import {
   chunkCacheLookupItems,
   ClientTranslationCache,
   computeCacheHitRate,
+  computeClientAutoRetryDelay,
   computeLiveTailDebounceDelay,
   computeProfileFingerprint,
   DEFAULT_MIN_ACTIVE_DELTA,
   formatBytes,
   isEndpointKeyless,
+  MAX_CLIENT_AUTO_RETRIES,
   MAX_SERVER_TEXT_CHARS,
   normalizeWholeTextParagraphBreaks,
   planIncrementalTranslation,
@@ -1209,6 +1211,71 @@ describe("progressive long-form scheduling helpers", () => {
         keyRequiredFromServer: undefined,
       }),
       false,
+    );
+  });
+});
+
+describe("computeClientAutoRetryDelay", () => {
+  it("returns null for non-retryable and permanent error codes regardless of retryable flag", () => {
+    assert.equal(MAX_CLIENT_AUTO_RETRIES, 2);
+
+    // Non-retryable flag always suppresses auto-retry
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: 0, code: "network_error", retryable: false }),
+      null,
+    );
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: 0, code: "rate_limited", retryable: false }),
+      null,
+    );
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: 0, code: "upstream_error", retryable: false }),
+      null,
+    );
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: 0, code: "timeout", retryable: false }),
+      null,
+    );
+
+    // Permanent / non-auto-retryable codes return null even if retryable is true
+    for (const code of [
+      "not_configured",
+      "auth_failed",
+      "invalid_request",
+      "disabled",
+      "aborted",
+    ] as const) {
+      assert.equal(
+        computeClientAutoRetryDelay({ attempt: 0, code, retryable: true }),
+        null,
+        `expected null for permanent error code ${code}`,
+      );
+    }
+  });
+
+  it("computes bounded backoff delays for transient errors and longer backoff for rate_limited", () => {
+    for (const code of ["network_error", "timeout", "upstream_error"] as const) {
+      assert.equal(computeClientAutoRetryDelay({ attempt: 0, code, retryable: true }), 600);
+      assert.equal(computeClientAutoRetryDelay({ attempt: 1, code, retryable: true }), 1800);
+      assert.equal(computeClientAutoRetryDelay({ attempt: 2, code, retryable: true }), null);
+      assert.equal(computeClientAutoRetryDelay({ attempt: 3, code, retryable: true }), null);
+    }
+
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: 0, code: "rate_limited", retryable: true }),
+      1500,
+    );
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: 1, code: "rate_limited", retryable: true }),
+      3500,
+    );
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: 2, code: "rate_limited", retryable: true }),
+      null,
+    );
+    assert.equal(
+      computeClientAutoRetryDelay({ attempt: -1, code: "network_error", retryable: true }),
+      null,
     );
   });
 });

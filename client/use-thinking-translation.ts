@@ -19,6 +19,7 @@ import {
   buildParagraphCacheKey,
   buildSegmentKey,
   chunkCacheLookupItems,
+  computeClientAutoRetryDelay,
   computeLiveTailDebounceDelay,
   computeProfileFingerprint,
   createCardSegmentOverlay,
@@ -83,7 +84,8 @@ type NullableKey = KeyString | null;
 type NullableNumber = number | null;
 type NullableError = ThinkingTranslationError | null;
 type SetTimeoutFn = typeof setTimeout;
-type NullableTimer = ReturnType<SetTimeoutFn> | null;
+type TimerHandle = ReturnType<SetTimeoutFn>;
+type NullableTimer = TimerHandle | null;
 type NullableSub = ActiveSubscriptionEntry | null;
 
 const DELTA_FLUSH_INTERVAL_MS = 380;
@@ -196,6 +198,9 @@ export function useThinkingTranslation({
   const completedInFlightRef = useRef(new Map<KeyString, ActiveSubscriptionEntry>());
   const liveCompletedRef = useRef(new Map<KeyString, KeyString>());
   const failedKeysRef = useRef(new Set<KeyString>());
+  const autoRetryCountRef = useRef(new Map<KeyString, number>());
+  const pendingAutoRetryKeysRef = useRef(new Set<KeyString>());
+  const autoRetryTimersRef = useRef(new Map<KeyString, TimerHandle>());
 
   const activeSubRef = useRef<NullableSub>(null);
   const activeTimerRef = useRef<NullableTimer>(null);
@@ -230,11 +235,58 @@ export function useThinkingTranslation({
     liveActiveParagraphIndexRef.current = null;
   }, []);
 
+  const clearAutoRetryKey = useCallback(
+    (key: KeyString, options?: { readonly resetCount?: boolean }) => {
+      const timer = autoRetryTimersRef.current.get(key);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        autoRetryTimersRef.current.delete(key);
+      }
+      pendingAutoRetryKeysRef.current.delete(key);
+      if (options?.resetCount) {
+        autoRetryCountRef.current.delete(key);
+      }
+    },
+    [],
+  );
+
+  const clearAutoRetryState = useCallback(() => {
+    for (const timer of autoRetryTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    autoRetryTimersRef.current.clear();
+    pendingAutoRetryKeysRef.current.clear();
+    autoRetryCountRef.current.clear();
+  }, []);
+
+  const hasTerminalFailedKeys = useCallback(() => {
+    for (const failedKey of failedKeysRef.current) {
+      if (!pendingAutoRetryKeysRef.current.has(failedKey)) {
+        return true;
+      }
+    }
+    return false;
+  }, []);
+
+  const wakePendingAutoRetries = useCallback(() => {
+    if (pendingAutoRetryKeysRef.current.size === 0) {
+      return false;
+    }
+    const pendingKeys = [...pendingAutoRetryKeysRef.current];
+    for (const pendingKey of pendingKeys) {
+      // Preserve accumulated autoRetryCountRef so MAX_CLIENT_AUTO_RETRIES is strictly enforced
+      clearAutoRetryKey(pendingKey);
+      failedKeysRef.current.delete(pendingKey);
+    }
+    return true;
+  }, [clearAutoRetryKey]);
+
   const cleanupAllWork = useCallback(() => {
     if (deltaFlushTimerRef.current !== null) {
       clearTimeout(deltaFlushTimerRef.current);
       deltaFlushTimerRef.current = null;
     }
+    clearAutoRetryState();
     clearActiveTailState();
 
     releaseEntry(wholeSubRef.current);
@@ -244,7 +296,7 @@ export function useThinkingTranslation({
       releaseEntry(entry);
     }
     completedInFlightRef.current.clear();
-  }, [clearActiveTailState]);
+  }, [clearAutoRetryState, clearActiveTailState]);
 
   // Reset per-profile runtime state when translation settings change
   useEffect(() => {
@@ -302,7 +354,16 @@ export function useThinkingTranslation({
 
       const controller = new AbortController();
       let settled = false;
-      let handle: PluginSubscriptionHandle;
+      let handle: PluginSubscriptionHandle | undefined;
+      let settledBeforeAssign = false;
+
+      const releaseSettledHandle = () => {
+        if (handle) {
+          void handle.release().catch(() => {});
+        } else {
+          settledBeforeAssign = true;
+        }
+      };
 
       try {
         handle = client.subscribe(
@@ -322,6 +383,7 @@ export function useThinkingTranslation({
             } else if (event.type === "done") {
               settled = true;
               handlers.onDone(event);
+              releaseSettledHandle();
             } else if (event.type === "error") {
               settled = true;
               handlers.onError({
@@ -330,6 +392,7 @@ export function useThinkingTranslation({
                 retryable: event.retryable,
                 statusCode: event.statusCode,
               });
+              releaseSettledHandle();
             }
           },
           {
@@ -342,6 +405,7 @@ export function useThinkingTranslation({
                 message: closedError?.message || "Translation stream closed unexpectedly.",
                 retryable: true,
               });
+              releaseSettledHandle();
             },
           },
         );
@@ -356,6 +420,11 @@ export function useThinkingTranslation({
         return null;
       }
 
+      if (settledBeforeAssign) {
+        void handle.release().catch(() => {});
+        return null;
+      }
+
       void handle.ready.catch((readyError: unknown) => {
         if (settled || controller.signal.aborted || !mountedRef.current) return;
         settled = true;
@@ -366,6 +435,7 @@ export function useThinkingTranslation({
           message,
           retryable: true,
         });
+        releaseSettledHandle();
       });
 
       return { handle, controller };
@@ -742,6 +812,7 @@ export function useThinkingTranslation({
               bumpNow();
               return;
             }
+            clearAutoRetryKey(wholeKey, { resetCount: true });
             failedKeysRef.current.delete(wholeKey);
             activeFallbackRef.current = "";
             segmentOverlay.set(
@@ -761,11 +832,39 @@ export function useThinkingTranslation({
           onError: (err) => {
             wholeSubRef.current = null;
             if (err.code === "disabled") {
+              clearAutoRetryKey(wholeKey, { resetCount: true });
+              failedKeysRef.current.delete(wholeKey);
               setError(null);
               bumpNow();
               return;
             }
             failedKeysRef.current.add(wholeKey);
+            const attempt = autoRetryCountRef.current.get(wholeKey) ?? 0;
+            const delayMs = computeClientAutoRetryDelay({
+              attempt,
+              code: err.code,
+              retryable: err.retryable,
+            });
+            if (delayMs !== null) {
+              const existingTimer = autoRetryTimersRef.current.get(wholeKey);
+              if (existingTimer !== undefined) {
+                clearTimeout(existingTimer);
+              }
+              autoRetryCountRef.current.set(wholeKey, attempt + 1);
+              pendingAutoRetryKeysRef.current.add(wholeKey);
+              const timer = setTimeout(() => {
+                autoRetryTimersRef.current.delete(wholeKey);
+                if (!mountedRef.current) return;
+                pendingAutoRetryKeysRef.current.delete(wholeKey);
+                failedKeysRef.current.delete(wholeKey);
+                bumpNow();
+                setQueueTick((value) => value + 1);
+              }, delayMs);
+              autoRetryTimersRef.current.set(wholeKey, timer);
+              bumpNow();
+              return;
+            }
+            clearAutoRetryKey(wholeKey);
             setError(err);
             bumpNow();
           },
@@ -881,6 +980,7 @@ export function useThinkingTranslation({
               setQueueTick((value) => value + 1);
               return;
             }
+            clearAutoRetryKey(key, { resetCount: true });
             failedKeysRef.current.delete(key);
             if (index === plan.completed.length - 1) {
               activeFallbackRef.current = "";
@@ -899,7 +999,8 @@ export function useThinkingTranslation({
               },
               { cacheable: event.complete !== false },
             );
-            if (failedKeysRef.current.size === 0) {
+            wakePendingAutoRetries();
+            if (!hasTerminalFailedKeys()) {
               setError(null);
             }
             bumpNow();
@@ -907,12 +1008,42 @@ export function useThinkingTranslation({
           },
           onError: (err) => {
             completedInFlightRef.current.delete(key);
+            liveCompletedRef.current.delete(key);
             if (err.code === "disabled") {
+              clearAutoRetryKey(key, { resetCount: true });
+              failedKeysRef.current.delete(key);
               setError(null);
               bumpNow();
               return;
             }
             failedKeysRef.current.add(key);
+            const attempt = autoRetryCountRef.current.get(key) ?? 0;
+            const delayMs = computeClientAutoRetryDelay({
+              attempt,
+              code: err.code,
+              retryable: err.retryable,
+            });
+            if (delayMs !== null) {
+              const existingTimer = autoRetryTimersRef.current.get(key);
+              if (existingTimer !== undefined) {
+                clearTimeout(existingTimer);
+              }
+              autoRetryCountRef.current.set(key, attempt + 1);
+              pendingAutoRetryKeysRef.current.add(key);
+              const timer = setTimeout(() => {
+                autoRetryTimersRef.current.delete(key);
+                if (!mountedRef.current) return;
+                pendingAutoRetryKeysRef.current.delete(key);
+                failedKeysRef.current.delete(key);
+                bumpNow();
+                setQueueTick((value) => value + 1);
+              }, delayMs);
+              autoRetryTimersRef.current.set(key, timer);
+              bumpNow();
+              setQueueTick((value) => value + 1);
+              return;
+            }
+            clearAutoRetryKey(key);
             setError(err);
             bumpNow();
             setQueueTick((value) => value + 1);
@@ -1004,8 +1135,14 @@ export function useThinkingTranslation({
                 },
                 { cacheable: event.complete !== false },
               );
-              setError(null);
+              const woke = wakePendingAutoRetries();
+              if (!hasTerminalFailedKeys()) {
+                setError(null);
+              }
               bumpNow();
+              if (woke) {
+                setQueueTick((value) => value + 1);
+              }
             },
             onError: (err) => {
               if (activeStreamingKeyRef.current !== targetKey) return;
@@ -1073,17 +1210,21 @@ export function useThinkingTranslation({
     runtime.settingsStore,
     segmentOverlay,
     startStream,
+    clearAutoRetryKey,
+    wakePendingAutoRetries,
+    hasTerminalFailedKeys,
     bumpNow,
     scheduleThrottledBump,
   ]);
 
   const translateNow = useCallback(() => {
+    clearAutoRetryState();
     failedKeysRef.current.clear();
     setError(null);
     setManualRequested(true);
     setQueueTick((value) => value + 1);
     bumpNow();
-  }, [bumpNow]);
+  }, [clearAutoRetryState, bumpNow]);
 
   const retry = useCallback(() => {
     if (!useWholeTextPath) {
@@ -1095,6 +1236,7 @@ export function useThinkingTranslation({
       if (retryPlan.mode === "partial") {
         // Retry ONLY failed paragraphs without discarding or force-refreshing succeeded segments
         for (const key of retryPlan.retryKeys) {
+          clearAutoRetryKey(key, { resetCount: true });
           failedKeysRef.current.delete(key);
         }
         setError(null);
@@ -1134,6 +1276,7 @@ export function useThinkingTranslation({
   }, [
     useWholeTextPath,
     cleanupAllWork,
+    clearAutoRetryKey,
     wholeKey,
     completedKeys,
     activeKey,
@@ -1188,9 +1331,10 @@ export function useThinkingTranslation({
         ? normalizeWholeTextParagraphBreaks(rawLiveWhole, partitions.completed.length)
         : "";
       const hasLiveWhole = liveWhole.length > 0;
-      const wholeFailed = failedKeysRef.current.has(wholeKey) ? 1 : 0;
+      const wholePendingRetry = pendingAutoRetryKeysRef.current.has(wholeKey);
+      const wholeFailed = failedKeysRef.current.has(wholeKey) && !wholePendingRetry ? 1 : 0;
 
-      if (error && !wholeSubRef.current) {
+      if (error && !wholeSubRef.current && !wholePendingRetry) {
         return {
           status: "error",
           translatedText: liveWhole,
@@ -1205,7 +1349,7 @@ export function useThinkingTranslation({
           retry,
         };
       }
-      if (wholeSubRef.current) {
+      if (wholeSubRef.current || wholePendingRetry) {
         return {
           status: hasLiveWhole ? "streaming" : "translating",
           translatedText: liveWhole,
@@ -1250,6 +1394,7 @@ export function useThinkingTranslation({
 
     const isBusy =
       completedInFlightRef.current.size > 0 ||
+      pendingAutoRetryKeysRef.current.size > 0 ||
       activeSubRef.current !== null ||
       activeTimerRef.current !== null;
 
@@ -1260,7 +1405,11 @@ export function useThinkingTranslation({
       if (segmentOverlay.has(key)) {
         cachedCompletedCount += 1;
       } else if (failedKeysRef.current.has(key)) {
-        failedCompletedCount += 1;
+        if (pendingAutoRetryKeysRef.current.has(key)) {
+          hasPendingUnfailed = true;
+        } else {
+          failedCompletedCount += 1;
+        }
       } else {
         hasPendingUnfailed = true;
       }

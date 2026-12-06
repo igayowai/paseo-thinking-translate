@@ -155,6 +155,8 @@
     "translatingHint": "正在翻译思考过程…",
     "originalSectionLabel": "原文",
     "retryAction": "重试",
+    "retryFailedAction": "重试失败段落",
+    "partialErrorTitle": "有 {{count}} 段翻译失败",
     "openSettingsAction": "前往设置",
     "errorCodeNotConfigured": "翻译服务或 API 密钥尚未配置。",
     "errorCodeAuthFailed": "认证失败，请检查 API 密钥是否正确。",

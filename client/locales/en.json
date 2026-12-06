@@ -155,6 +155,8 @@
     "translatingHint": "Translating thinking process…",
     "originalSectionLabel": "Original",
     "retryAction": "Retry",
+    "retryFailedAction": "Retry failed",
+    "partialErrorTitle": "{{count}} paragraph(s) failed to translate",
     "openSettingsAction": "Open settings",
     "errorCodeNotConfigured": "Provider or API key is not configured.",
     "errorCodeAuthFailed": "Authentication failed. Check your API key.",

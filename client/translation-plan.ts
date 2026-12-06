@@ -1,4 +1,4 @@
-import type { TranslationSkipReason } from "../shared/contracts.ts";
+import type { TranslationErrorCode, TranslationSkipReason } from "../shared/contracts.ts";
 import {
   canonicalCredentialDestination,
   computeTranslationProfileFingerprint,
@@ -80,6 +80,41 @@ export const DEFAULT_MIN_ACTIVE_DELTA = 80;
 export const MAX_SERVER_TEXT_CHARS = 100_000;
 export const MAX_TRANSLATION_SEGMENT_CHARS = 90_000;
 export const MIN_LIVE_MAX_WAIT_MS = 2500;
+export const MAX_CLIENT_AUTO_RETRIES = 2;
+
+const NON_AUTO_RETRYABLE_CODES: ReadonlySet<TranslationErrorCode> = new Set([
+  "not_configured",
+  "auth_failed",
+  "invalid_request",
+  "disabled",
+  "aborted",
+]);
+
+/**
+ * Computes client-side automatic retry backoff delay in milliseconds for transient failures.
+ * Returns `null` when the error is non-retryable, matches a permanent error code, or
+ * has exhausted `MAX_CLIENT_AUTO_RETRIES`.
+ */
+export function computeClientAutoRetryDelay(input: {
+  readonly attempt: number;
+  readonly code: TranslationErrorCode;
+  readonly retryable: boolean;
+}): number | null {
+  if (!input.retryable || NON_AUTO_RETRYABLE_CODES.has(input.code)) {
+    return null;
+  }
+  if (
+    !Number.isFinite(input.attempt) ||
+    input.attempt < 0 ||
+    input.attempt >= MAX_CLIENT_AUTO_RETRIES
+  ) {
+    return null;
+  }
+  if (input.code === "rate_limited") {
+    return input.attempt === 0 ? 1500 : 3500;
+  }
+  return input.attempt === 0 ? 600 : 1800;
+}
 
 function fnv1a32(input: string): string {
   let hash = 0x811c9dc5;
