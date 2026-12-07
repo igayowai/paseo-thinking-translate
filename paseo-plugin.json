@@ -11,6 +11,10 @@
     "paseo": ">=0.17.1"
   },
   "translations": {
+    "ko": {
+      "name": "사고 과정 번역",
+      "description": "에이전트의 사고 과정을 번역합니다. 문단 단위 표시, 같은 언어 건너뛰기, 로컬 캐시, 번역·원문 보기 전환 및 Vivid Activity 연동을 지원합니다."
+    },
     "zh-CN": {
       "name": "思考翻译",
       "description": "翻译 Agent 思考过程，支持段落稳定呈现、同语种智能跳过、本地持久化缓存、译文/双语/原文切换及 Vivid Activity 插槽集成。"

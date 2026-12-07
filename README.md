@@ -11,7 +11,7 @@ A Paseo plugin (`>=0.17.1`) that translates agent reasoning (`thought` / `reason
 - **Two-tier caching & coalescing**: 500-entry in-memory LRU + 1,000-entry atomic disk cache (`0600`), in-flight request coalescing, concurrency limiting, and exponential backoff retries.
 - **Private destination-bound credentials**: API keys are stored daemon-side in `~/.paseo/plugin-data/paseo-thinking-translate/secrets.json` (`0600`) strictly keyed per provider + normalized endpoint, and daemon environment variables (such as `OPENAI_API_KEY` for the default `https://api.openai.com/v1` endpoint) are bound to their approved destination. Unsaved destinations never receive existing stored keys or daemon environment credentials during connection tests. Raw keys are never written to shared plugin settings or logs.
 - **Vivid Activity integration**: Respects Vivid Activity turn folding and thinking expansion preferences, and seamlessly integrates into Vivid Activity's `paseo.vividActivity.reasoningBodySlot.v1` slot to preserve native headers, timers, and numbered step rails.
-- **Cross-platform & bilingual**: 100% React Native UI primitives using Paseo theme tokens and native `en` / `zh-CN` translations.
+- **Cross-platform & multilingual**: 100% React Native UI primitives using Paseo theme tokens and native `en` / `zh-CN` / `ko` translations.
 
 ## Installation
 

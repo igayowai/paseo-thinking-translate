@@ -39,40 +39,33 @@ function extractPlaceholders(template: string): string[] {
   return [...new Set(matches.map((match) => match[1]))].sort();
 }
 
-describe("client locale resources (en.json & zh-CN.json)", () => {
-  const enRaw = JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "en.json"), "utf8"));
-  const zhRaw = JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "zh-CN.json"), "utf8"));
-  const en = flattenResource(enRaw);
-  const zhCN = flattenResource(zhRaw);
+describe("client locale resources (en, zh-CN, ko)", () => {
+  const readLocale = (locale: string) => flattenResource(JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, locale + ".json"), "utf8")));
+  const en = readLocale("en");
+  const locales = [["en", en], ["zh-CN", readLocale("zh-CN")], ["ko", readLocale("ko")]] as const;
 
   it("contains non-empty translations for all keys", () => {
     assert.ok(en.size > 0, "en.json must not be empty");
-    for (const [key, value] of en) {
-      assert.ok(value.trim().length > 0, `Empty en.json translation for key: ${key}`);
-    }
-    for (const [key, value] of zhCN) {
-      assert.ok(value.trim().length > 0, `Empty zh-CN.json translation for key: ${key}`);
+    for (const [locale, resource] of locales) {
+      for (const [key, value] of resource) {
+        assert.ok(value.trim().length > 0, `Empty ${locale} translation for key: ${key}`);
+      }
     }
   });
 
-  it("has exact key parity between en.json and zh-CN.json", () => {
-    const unknownInZh = [...zhCN.keys()].filter((key) => !en.has(key));
-    const missingInZh = [...en.keys()].filter((key) => !zhCN.has(key));
-    assert.deepEqual(unknownInZh, [], `Unknown keys in zh-CN.json: ${unknownInZh.join(", ")}`);
-    assert.deepEqual(missingInZh, [], `Missing keys in zh-CN.json: ${missingInZh.join(", ")}`);
+  it("has exact key parity across all locales", () => {
+    for (const [locale, resource] of locales.slice(1)) {
+      assert.deepEqual([...resource.keys()].sort(), [...en.keys()].sort(), `Key mismatch in ${locale}`);
+    }
   });
 
   it("matches every interpolation placeholder exactly across locales", () => {
-    for (const [key, enValue] of en) {
-      const zhValue = zhCN.get(key);
-      assert.ok(zhValue !== undefined, `Missing zh-CN key: ${key}`);
-      const enVars = extractPlaceholders(enValue);
-      const zhVars = extractPlaceholders(zhValue);
-      assert.deepEqual(
-        zhVars,
-        enVars,
-        `Placeholder mismatch for "${key}": en=[${enVars.join(",")}] vs zh-CN=[${zhVars.join(",")}]`,
-      );
+    for (const [locale, resource] of locales.slice(1)) {
+      for (const [key, enValue] of en) {
+        const value = resource.get(key);
+        assert.ok(value !== undefined, `Missing ${locale} key: ${key}`);
+        assert.deepEqual(extractPlaceholders(value), extractPlaceholders(enValue), `Placeholder mismatch in ${locale}: ${key}`);
+      }
     }
   });
 
@@ -83,21 +76,21 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "settings.provider.baseUrlInvalid",
     ]) {
       assert.ok(en.has(requiredKey), `Missing key in en.json: ${requiredKey}`);
-      assert.ok(zhCN.has(requiredKey), `Missing key in zh-CN.json: ${requiredKey}`);
     }
   });
 
   it("includes partial failure banner title and retry-failed action keys with matching count placeholder", () => {
-    for (const requiredKey of ["card.partialErrorTitle", "card.retryFailedAction"]) {
-      const enVal = en.get(requiredKey);
-      const zhVal = zhCN.get(requiredKey);
-      assert.ok(enVal && enVal.trim().length > 0, `Missing/empty en.json key: ${requiredKey}`);
-      assert.ok(zhVal && zhVal.trim().length > 0, `Missing/empty zh-CN.json key: ${requiredKey}`);
+    for (const [, resource] of locales) {
+      assert.ok(resource.get("card.partialErrorTitle"));
+      assert.ok(resource.get("card.retryFailedAction"));
+      assert.deepEqual(extractPlaceholders(resource.get("card.partialErrorTitle")!), ["count"]);
+      assert.deepEqual(extractPlaceholders(resource.get("card.retryFailedAction")!), []);
     }
+  });
 
-    assert.deepEqual(extractPlaceholders(en.get("card.partialErrorTitle") ?? ""), ["count"]);
-    assert.deepEqual(extractPlaceholders(zhCN.get("card.partialErrorTitle") ?? ""), ["count"]);
-    assert.deepEqual(extractPlaceholders(en.get("card.retryFailedAction") ?? ""), []);
-    assert.deepEqual(extractPlaceholders(zhCN.get("card.retryFailedAction") ?? ""), []);
+  it("includes Korean manifest metadata", () => {
+    const manifest = JSON.parse(fs.readFileSync(path.resolve(LOCALES_DIR, "../../paseo-plugin.json"), "utf8"));
+    assert.match(manifest.translations.ko.name, /[가-힣]/);
+    assert.match(manifest.translations.ko.description, /[가-힣]/);
   });
 });
