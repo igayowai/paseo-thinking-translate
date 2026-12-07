@@ -82,6 +82,24 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     requiresApiKey: true,
   },
   {
+    id: "groq",
+    label: "Groq (Fast)",
+    provider: "openai-compatible",
+    baseUrl: "https://api.groq.com/openai/v1",
+    model: "openai/gpt-oss-20b",
+    apiKeyEnvVar: "GROQ_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "qwen-mt",
+    label: "Qwen-MT Flash",
+    provider: "openai-compatible",
+    baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-mt-flash",
+    apiKeyEnvVar: "DASHSCOPE_API_KEY",
+    requiresApiKey: true,
+  },
+  {
     id: "openrouter",
     label: "OpenRouter",
     provider: "openai-compatible",
@@ -230,8 +248,13 @@ export function isHunyuanMtModel(model: string): boolean {
   return /(?:^|\/)hunyuan-mt/i.test(model.trim());
 }
 
+export function isQwenMtModel(model: string): boolean {
+  return /(?:^|\/)qwen-mt(?:-|$)/i.test(model.trim());
+}
+
 export function providerUsesContextHint(provider: ProviderKind, model: string): boolean {
-  return provider !== "google-free" && !isHunyuanMtModel(model);
+  return provider !== "google-free" && !isHunyuanMtModel(model) &&
+    !(provider === "openai-compatible" && isQwenMtModel(model));
 }
 
 export function normalizeCacheBaseUrl(baseUrl: string): string {

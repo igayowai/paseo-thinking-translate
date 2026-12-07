@@ -42,6 +42,7 @@ test("OpenAI streams chat deltas and sends the prompt with terminology context a
     const body = JSON.parse(String(init?.body));
     assert.equal(body.model, options.model);
     assert.equal(body.stream, true);
+    assert.equal(body.thinking, undefined);
     assert.equal(body.messages[1].content, options.text);
     assert.match(body.messages[0].content, /Simplified Chinese/);
     assert.match(body.messages[0].content, /Markdown structure/);
@@ -87,6 +88,82 @@ test("OpenAI permits a genuine loopback without credentials and accepts a JSON c
   assert.deepEqual(await collect({ ...options, baseUrl: "http://127.0.0.1:11434/v1/", apiKey: null }, fetcher), ["检查配置。"]);
   await assert.rejects(collect({ ...options, baseUrl: "https://localhost.example.test", apiKey: null }, fetcher), { code: "not_configured" });
   await assert.rejects(collect({ ...options, baseUrl: "file:///etc/hosts" }, fetcher), { code: "invalid_request" });
+});
+
+test("DeepSeek disables thinking for its API and for Flash models on compatible endpoints", async () => {
+  for (const [baseUrl, model] of [
+    ["https://api.deepseek.com/v1", "deepseek-chat"],
+    ["https://deepseek.com/v1", "deepseek-chat"],
+    ["https://example.test/v1", "deepseek/deepseek-v4.1-flash"],
+    ["https://example.test/v1", "deepseek-flash"],
+  ]) {
+    const fetcher: typeof fetch = async (_request, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.thinking, { type: "disabled" });
+      assert.deepEqual(body.messages.map(({ role }: { role: string }) => role), ["system", "user"]);
+      return Response.json({ choices: [{ message: { content: "译文" } }] });
+    };
+    assert.deepEqual(await collect({ ...options, baseUrl, model }, fetcher), ["译文"]);
+  }
+
+  const nonDeepSeekFetcher: typeof fetch = async (_request, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.equal("thinking" in body, false);
+    return Response.json({ choices: [{ message: { content: "译文" } }] });
+  };
+  assert.deepEqual(
+    await collect({ ...options, baseUrl: "https://independent-deepseek.com/v1", model: "gpt-4.1-mini" }, nonDeepSeekFetcher),
+    ["译文"],
+  );
+});
+
+test("Qwen-MT sends only the source text and translation options without a system role", async () => {
+  const model = "qwen-mt-flash";
+  for (const [targetLanguage, target_lang, translation] of [
+    ["ko", "Korean", "번역"], ["zh-CN", "Chinese", "译文"], ["zh-TW", "Traditional Chinese", "譯文"],
+  ] as const) {
+    const fetcher: typeof fetch = async (request, init) => {
+      assert.equal(String(request), "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions");
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        model,
+        stream: true,
+        messages: [{ role: "user", content: options.text }],
+        translation_options: { source_lang: "auto", target_lang },
+      });
+      return sse(["data: " + JSON.stringify({ choices: [{ delta: { content: translation }, finish_reason: "stop" }] }), ""]);
+    };
+    assert.deepEqual(await collect({
+      ...options, baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model, targetLanguage,
+    }, fetcher), [translation]);
+  }
+});
+
+test("Qwen-MT Plus requests one JSON completion while Flash and Turbo still stream", async () => {
+  for (const [model, stream] of [
+    ["qwen-mt-plus", false], ["Alibaba/QWEN-MT-PLUS-2026-01-01", false],
+    ["qwen-mt-flash", true], ["qwen-mt-turbo", true],
+  ] as const) {
+    const statuses: boolean[] = [];
+    const deltas = await collect({
+      ...options, model, onCompleteStatus: (complete) => statuses.push(complete),
+    }, async (_request, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.stream, stream);
+      assert.deepEqual(body.messages, [{ role: "user", content: options.text }]);
+      const accept = new Headers(init?.headers).get("accept")!;
+      if (!stream) {
+        assert.equal(accept, "application/json");
+        return Response.json({ choices: [{ message: { content: "complete translation" }, finish_reason: "stop" }] });
+      }
+      assert.match(accept, /text\/event-stream/);
+      return sse([
+        'data: {"choices":[{"delta":{"content":"complete "}}]}', "",
+        'data: {"choices":[{"delta":{"content":"translation"},"finish_reason":"stop"}]}', "",
+      ]);
+    });
+    assert.deepEqual(deltas, stream ? ["complete ", "translation"] : ["complete translation"]);
+    assert.deepEqual(statuses, [true]);
+  }
 });
 
 test("Anthropic normalizes the versioned endpoint and reads only text events and content blocks", async () => {

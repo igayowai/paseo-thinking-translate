@@ -259,6 +259,7 @@ test("cache identity trims source and includes all output-affecting inputs", () 
   for (const providerIdentity of [
     { ...identity, provider: "google-free" as const },
     { ...identity, model: "tencent/Hunyuan-MT-7B" },
+    { ...identity, model: "qwen-mt-flash" },
   ]) {
     assert.equal(makeCacheKey(providerIdentity), makeCacheKey({ ...providerIdentity, contextHint: "Ignored context" }));
   }

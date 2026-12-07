@@ -1,6 +1,6 @@
 import type { TranslationErrorCode } from "../shared/contracts.ts";
 import {
-  isHunyuanMtModel, isLocalEndpointUrl, isValidEndpointUrl, providerUsesContextHint,
+  isHunyuanMtModel, isLocalEndpointUrl, isQwenMtModel, isValidEndpointUrl, providerUsesContextHint,
   TARGET_LANGUAGE_NAMES, type ProviderKind, type TargetLanguage,
 } from "../shared/settings.ts";
 import { redactSecrets } from "./credentials.ts";
@@ -238,23 +238,40 @@ function llmRequest(input: ProviderRequest): { url: URL; init: RequestInit } {
   const prompt = systemPrompt(input);
   let body: object;
   switch (input.provider) {
-    case "openai-compatible":
+    case "openai-compatible": {
       url.pathname = url.pathname.replace(/\/+$/, "");
       if (!url.pathname.endsWith("/chat/completions")) url.pathname = `${url.pathname}/chat/completions`;
       if (input.apiKey) headers.authorization = `Bearer ${input.apiKey}`;
-      body = isHunyuanMtModel(input.model)
-        ? {
-            model: input.model,
-            stream: true,
-            temperature: 0.3,
-            messages: [{ role: "user", content: hunyuanMtUserPrompt(input) }],
-          }
-        : {
-            model: input.model,
-            stream: true,
-            messages: [{ role: "system", content: prompt }, { role: "user", content: input.text }],
-          };
+      const host = url.hostname.toLowerCase();
+      const deepSeek = host === "deepseek.com" || host.endsWith(".deepseek.com") ||
+        /(?:^|\/)deepseek-(?:v\d+(?:\.\d+)?-)?flash/i.test(input.model.trim());
+      const common = { model: input.model, stream: true, thinking: deepSeek ? { type: "disabled" } : undefined };
+      if (isQwenMtModel(input.model)) {
+        // Plus streams cumulative prefixes, which the incremental SSE reader would duplicate.
+        const stream = !/(?:^|\/)qwen-mt-plus(?:-|$)/i.test(input.model.trim());
+        if (!stream) headers.accept = "application/json";
+        // Qwen-MT documents "Chinese" as the API name for Simplified Chinese.
+        const targetLang = input.targetLanguage === "zh-CN" ? "Chinese" : TARGET_LANGUAGE_NAMES[input.targetLanguage].english;
+        body = {
+          ...common,
+          stream,
+          messages: [{ role: "user", content: input.text }],
+          translation_options: { source_lang: "auto", target_lang: targetLang },
+        };
+      } else if (isHunyuanMtModel(input.model)) {
+        body = {
+          ...common,
+          temperature: 0.3,
+          messages: [{ role: "user", content: hunyuanMtUserPrompt(input) }],
+        };
+      } else {
+        body = {
+          ...common,
+          messages: [{ role: "system", content: prompt }, { role: "user", content: input.text }],
+        };
+      }
       break;
+    }
     case "anthropic": {
       const path = url.pathname.replace(/\/$/, "").replace(/\/v1(?:\/messages)?$/, "");
       url.pathname = `${path}/v1/messages`;
