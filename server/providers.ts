@@ -1,9 +1,11 @@
 import type { TranslationErrorCode } from "../shared/contracts.ts";
 import {
   isHunyuanMtModel, isLocalEndpointUrl, isValidEndpointUrl, providerUsesContextHint,
+  resolveAzureTranslatorEndpoint,
   TARGET_LANGUAGE_NAMES, type ProviderKind, type TargetLanguage,
 } from "../shared/settings.ts";
 import { redactSecrets } from "./credentials.ts";
+import { protectLines, restoreChunk, type ProtectedChunk } from "./inline-protect.ts";
 import { splitTextByBudget } from "./text.ts";
 
 export class TranslationError extends Error {
@@ -132,7 +134,7 @@ function parseJson(body: string): unknown {
   }
 }
 
-function readTranslation(payload: unknown, provider: ProviderKind, streamed: boolean): { text: string; complete: boolean } {
+function readTranslation(payload: unknown, provider: Exclude<ProviderKind, "azure-translator">, streamed: boolean): { text: string; complete: boolean } {
   const data = object(payload);
   checkProviderError(data);
   switch (provider) {
@@ -223,6 +225,12 @@ function hunyuanMtUserPrompt(input: ProviderRequest): string {
   return `${header}\n\n${input.text}`;
 }
 
+function validateApiKey(apiKey: string | null): void {
+  if (apiKey && /[^\x20-\x7e]/.test(apiKey)) {
+    throw new TranslationError("invalid_request", "The translation API key contains invalid header characters.");
+  }
+}
+
 function llmRequest(input: ProviderRequest): { url: URL; init: RequestInit } {
   if (!input.baseUrl.trim() || !input.model.trim()) {
     throw new TranslationError("not_configured", "Configure a translation endpoint and model first.");
@@ -230,9 +238,7 @@ function llmRequest(input: ProviderRequest): { url: URL; init: RequestInit } {
   const url = endpoint(input.baseUrl);
   const local = input.provider === "openai-compatible" && isLocalEndpointUrl(url.origin);
   if (!input.apiKey && !local) throw new TranslationError("not_configured", "Configure an API key for the translation provider.");
-  if (input.apiKey && /[^\x20-\x7e]/.test(input.apiKey)) {
-    throw new TranslationError("invalid_request", "The translation API key contains invalid header characters.");
-  }
+  validateApiKey(input.apiKey);
 
   const headers: Record<string, string> = { "content-type": "application/json", accept: "text/event-stream, application/json" };
   const prompt = systemPrompt(input);
@@ -288,6 +294,86 @@ function llmRequest(input: ProviderRequest): { url: URL; init: RequestInit } {
   return { url, init: { method: "POST", headers, body: JSON.stringify(body), redirect: "error", signal: input.signal } };
 }
 
+const AZURE_MAX_ITEMS = 100;
+const AZURE_MAX_CHARS = 9000;
+
+function azureErrorCode(payload: unknown): string {
+  const code = object(object(payload)?.error)?.code;
+  return typeof code === "number" || typeof code === "string" ? String(code) : "";
+}
+
+function azureLimitError(code: string, retryAfterMs?: number): TranslationError | undefined {
+  if (code === "403001") return new TranslationError("rate_limited", "Azure Translator free quota was exceeded.", false, 403);
+  if (/^42900[0-2]$/.test(code)) return responseError(429, retryAfterMs);
+}
+
+async function* azureTranslator(input: ProviderRequest, fetcher: typeof fetch): AsyncGenerator<string> {
+  if (!input.baseUrl.trim()) throw new TranslationError("not_configured", "Configure a translation endpoint first.");
+  const endpoint = resolveAzureTranslatorEndpoint(input.baseUrl);
+  if (!endpoint) throw new TranslationError("invalid_request", "Azure Translator requires an HTTPS endpoint without embedded credentials. HTTP is allowed only for loopback addresses.");
+  validateApiKey(input.apiKey);
+  if (!input.apiKey?.trim()) throw new TranslationError("not_configured", "Configure an API key for the translation provider.");
+  const { url } = endpoint;
+  const language = input.targetLanguage === "zh-CN" ? "zh-Hans"
+    : input.targetLanguage === "zh-TW" ? "zh-Hant" : input.targetLanguage;
+  url.searchParams.set("api-version", "3.0");
+  url.searchParams.set("to", language);
+  url.searchParams.set("textType", "html");
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json; charset=utf-8",
+    "ocp-apim-subscription-key": input.apiKey!,
+  };
+  const region = input.model.trim();
+  if (region && region.toLowerCase() !== "global") {
+    if (/[^\x20-\x7e]/.test(region)) throw new TranslationError("invalid_request", "The Azure region contains invalid header characters.");
+    headers["ocp-apim-subscription-region"] = region;
+  }
+
+  const lines = protectLines(input.text, AZURE_MAX_CHARS);
+  const chunks = lines.flatMap((line) => line.chunks.filter((chunk) => chunk.html));
+  const translated = new Map<ProtectedChunk, string | null>();
+  let offset = 0;
+  while (offset < chunks.length) {
+    if (input.signal.aborted) throw new TranslationError("aborted", "Translation was cancelled.");
+    const batch: ProtectedChunk[] = [];
+    let length = 0;
+    while (offset < chunks.length && batch.length < AZURE_MAX_ITEMS && length + chunks[offset].html.length <= AZURE_MAX_CHARS) {
+      const chunk = chunks[offset++];
+      batch.push(chunk);
+      length += chunk.html.length;
+    }
+    const response = await fetchResponse(fetcher, url, {
+      method: "POST", headers, redirect: "error", signal: input.signal,
+      body: JSON.stringify(batch.map(({ html }) => ({ Text: html }))),
+    }, "azure-translator");
+    const payload = parseJson(await response.text());
+    const code = azureErrorCode(payload);
+    const limitError = azureLimitError(code);
+    if (limitError) throw limitError;
+    if (/^[45]\d{5}$/.test(code)) throw responseError(Number(code.slice(0, 3)));
+    checkProviderError(object(payload));
+    if (!Array.isArray(payload) || payload.length !== batch.length) {
+      throw new TranslationError("upstream_error", "Azure Translator returned an unexpected number of translations.");
+    }
+    batch.forEach((chunk, index) => {
+      const html = first(object(payload[index])?.translations)?.text;
+      if (typeof html !== "string") throw new TranslationError("upstream_error", "Azure Translator returned malformed translation data.");
+      translated.set(chunk, restoreChunk(chunk, html));
+    });
+  }
+
+  let complete = true;
+  for (const line of lines) {
+    const results = line.chunks.map((chunk) => chunk.html ? (translated.get(chunk) ?? null) : chunk.leading + chunk.trailing);
+    const restored = !results.includes(null);
+    complete &&= restored;
+    yield (restored ? line.prefix + results.join("") : line.original) + line.ending;
+  }
+  // A fallback is safe to display, but should not become a permanent cache hit.
+  input.onCompleteStatus?.(complete);
+}
+
 async function* googleFree(input: ProviderRequest, fetcher: typeof fetch): AsyncGenerator<string> {
   // Keep the total encoded URL below common 8 KiB request-line limits.
   const chunks = splitTextByBudget(input.text, 5000, (character) =>
@@ -302,27 +388,37 @@ async function* googleFree(input: ProviderRequest, fetcher: typeof fetch): Async
     const url = new URL("https://translate.googleapis.com/translate_a/single");
     url.search = new URLSearchParams({ client: "gtx", sl: "auto", tl: input.targetLanguage, dt: "t", q: text }).toString();
     const response = await fetchResponse(fetcher, url, { method: "GET", redirect: "error", signal: input.signal });
-    const { text: translation } = readTranslation(parseJson(await response.text()), input.provider, false);
+    const { text: translation } = readTranslation(parseJson(await response.text()), "google-free", false);
     if (!translation.trim()) throw new TranslationError("upstream_error", "The translation provider returned no translated text.");
     yield chunk.slice(0, chunk.indexOf(text)) + translation + chunk.slice(chunk.indexOf(text) + text.length);
   }
 }
 
-async function fetchResponse(fetcher: typeof fetch, url: URL, init: RequestInit): Promise<Response> {
+async function fetchResponse(fetcher: typeof fetch, url: URL, init: RequestInit, provider?: ProviderKind): Promise<Response> {
   const response = await fetcher(url, init);
   if (response.ok) return response;
-  void response.body?.cancel().catch(() => undefined);
   const retryAfter = response.status === 429 || response.status === 503 ? response.headers.get("retry-after")?.trim() : undefined;
   const delay = retryAfter
     ? (/^-?\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now())
     : NaN;
   const retryAfterMs = Number.isNaN(delay) ? undefined : Math.min(15_000, Math.max(0, delay));
+  if (provider === "azure-translator" && (response.status === 403 || response.status === 429)) {
+    const payload: unknown = await response.json().catch(() => undefined);
+    const error = azureLimitError(azureErrorCode(payload), retryAfterMs);
+    if (error) throw error;
+  } else {
+    void response.body?.cancel().catch(() => undefined);
+  }
   throw responseError(response.status, retryAfterMs);
 }
 
 export async function* streamProvider(input: ProviderRequest, fetcher: typeof fetch = globalThis.fetch): AsyncGenerator<string> {
   try {
     if (input.signal.aborted) throw new TranslationError("aborted", "Translation was cancelled.");
+    if (input.provider === "azure-translator") {
+      yield* azureTranslator(input, fetcher);
+      return;
+    }
     if (input.provider === "google-free") {
       yield* googleFree(input, fetcher);
       input.onCompleteStatus?.(true);

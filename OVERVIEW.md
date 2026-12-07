@@ -17,6 +17,7 @@ By default, Thinking Translate is enabled in automatic mode targeting the defaul
 Open Settings > Plugins > Thinking Translate (or run `/think-translate settings` in the composer) to configure a translation backend:
 
 - OpenAI-compatible endpoints (default): works with OpenAI, DeepSeek, OpenRouter, SiliconFlow (including `tencent/Hunyuan-MT-7B` with adapted prompt formatting), Ollama, LM Studio, or any compatible proxy. Built-in presets fill the base URL, default model, and environment variable name.
+- Azure Translator (Free 2M) preset. F0 includes 2 million characters per month. Configure an Azure resource key, using `global` for a global resource or its Azure region code for a regional resource. Remote endpoints require HTTPS.
 - Anthropic Messages API: sends requests to `/v1/messages` with `x-api-key`.
 - Google Gemini API: sends requests to the Gemini streaming endpoint with `x-goog-api-key`.
 - Google Translate (free): uses the unofficial Google Translate GTX endpoint with no API key required for quick testing.
@@ -37,7 +38,7 @@ API keys are stored only on the daemon host in a local file with owner-only perm
 
 ## Data handling and limits
 
-When a translation runs, the daemon sends the reasoning text to the translation endpoint you configured. For multi-paragraph reasoning (including paragraph mode, multi-paragraph after completion, and live streaming mode), general-purpose LLM providers also receive a short preceding context hint of up to 240 characters to keep terminology consistent; Hunyuan-MT prompt templates and Google Translate (free) do not send context hints. Clicking Test connection sends a fixed short sample sentence to verify connectivity. When using Google Translate (free), the source text is sent via GET query parameters. Local translation cache entries are stored on the daemon host at `~/.paseo/plugin-data/paseo-thinking-translate/cache.json` (`0600`).
+When a translation runs, the daemon sends the reasoning text to the translation endpoint you configured. For multi-paragraph reasoning (including paragraph mode, multi-paragraph after completion, and live streaming mode), general-purpose LLM providers also receive a short preceding context hint of up to 240 characters to keep terminology consistent; Hunyuan-MT prompt templates and Google Translate (free) do not send context hints. Azure Translator also omits context hints. It replaces recognized inline code, URLs, and paths with placeholders before sending the text and restores them locally. A line whose placeholders cannot be restored keeps its original text. Clicking Test connection sends a fixed short sample sentence to verify connectivity. When using Google Translate (free), the source text is sent via GET query parameters. Local translation cache entries are stored on the daemon host at `~/.paseo/plugin-data/paseo-thinking-translate/cache.json` (`0600`).
 
 To coordinate with Vivid Activity, the server reads `~/.paseo/config.json` and `~/.paseo/plugin-settings/vivid-activity/display.json` read-only, and queries the active agent's projected timeline through the Paseo SDK to identify folded turns. None of this local configuration or timeline metadata is sent to external services.
 

@@ -17,6 +17,7 @@
 打开「设置 > 插件 > 思考翻译」（或在输入框运行 `/think-translate settings`）配置翻译服务：
 
 - OpenAI 兼容接口（默认）：支持 OpenAI、DeepSeek、OpenRouter、硅基流动 SiliconFlow（内置 `tencent/Hunyuan-MT-7B` 预设并自动适配混元翻译提示词模板）、Ollama、LM Studio 及各类兼容代理。
+- Azure 翻译（Free 2M）预设。F0 每月提供 200 万字符额度。请配置 Azure 资源密钥。全局资源使用 `global`，区域资源使用对应的 Azure 区域代码。远程端点必须使用 HTTPS。
 - Anthropic 接口：通过 `x-api-key` 请求 `/v1/messages`。
 - Google Gemini 接口：通过 `x-goog-api-key` 请求 Gemini 流式接口。
 - Google 免费翻译：使用非官方 GTX 免密钥端点，适合快速体验。
@@ -37,7 +38,7 @@ API 密钥仅保存在宿主机本地私密文件（`~/.paseo/plugin-data/paseo-
 
 ## 数据流向与限制
 
-执行翻译时，守护进程会将思考文本发送到你配置的翻译服务端点。翻译多段思考内容时（包括段落稳定模式、思考结束后多段翻译及实时流式模式），向通用大语言模型请求会附带少量前文上下文（不超过 240 字）以保持术语连贯；混元翻译模型（Hunyuan-MT）模板与 Google 免费翻译不发送前文上下文。点击「测试连接」时会向目标端点发送固定的简短示例句以验证连通性。使用 Google 免费翻译时，原文会通过 GET 查询参数发送。本地缓存文件保存在宿主机的 `~/.paseo/plugin-data/paseo-thinking-translate/cache.json`（`0600` 权限）。
+执行翻译时，守护进程会将思考文本发送到你配置的翻译服务端点。翻译多段思考内容时（包括段落稳定模式、思考结束后多段翻译及实时流式模式），向通用大语言模型请求会附带少量前文上下文（不超过 240 字）以保持术语连贯；混元翻译模型（Hunyuan-MT）模板与 Google 免费翻译不发送前文上下文。Azure 翻译也不会发送前文上下文。发送文本前，插件会把识别到的行内代码、网址和路径替换为占位符，并在本地恢复。无法恢复占位符的行会保留原文。点击「测试连接」时会向目标端点发送固定的简短示例句以验证连通性。使用 Google 免费翻译时，原文会通过 GET 查询参数发送。本地缓存文件保存在宿主机的 `~/.paseo/plugin-data/paseo-thinking-translate/cache.json`（`0600` 权限）。
 
 为了与 Vivid Activity 协同折叠和展开行为，服务端会只读访问 `~/.paseo/config.json` 与 `~/.paseo/plugin-settings/vivid-activity/display.json`，并通过 Paseo SDK 查询当前智能体的投影时间线以识别已折叠轮次。上述本机配置与时间线索引数据均仅在本地使用，不会发送到任何外部服务。
 

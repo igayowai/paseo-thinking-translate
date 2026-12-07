@@ -46,6 +46,99 @@ async function makeTranslator(t: TestContext, fetch: typeof globalThis.fetch, ov
   return { translator, cache, credentials, root };
 }
 
+const azureSettings = {
+  ...DEFAULT_TRANSLATION_SETTINGS,
+  provider: "azure-translator",
+  targetLanguage: "ko",
+  baseUrl: "https://api.cognitive.microsofttranslator.com",
+  model: "global",
+  apiKeyEnvVar: "AZURE_TRANSLATOR_KEY",
+} as const;
+
+test("Azure preserves long inline code, fenced blocks, line endings and indentation", async (t) => {
+  const inline = "`" + "privateIdentifier".repeat(320) + "`";
+  const fence = "```ts\r\nconst localOnly = true;\r\n```\r\n";
+  const source = "  - Check " + inline + "\r\n\r\n" + fence + "  > Inspect src/private/entry.ts  \r\n";
+  const resultText = source.replace("Check", "확인").replace("Inspect", "검토");
+  let requests = 0;
+  const settings = azureSettings;
+  const { translator, credentials } = await makeTranslator(t, async (request, init) => {
+    requests += 1;
+    const url = new URL(String(request));
+    assert.equal(url.origin, settings.baseUrl);
+    assert.equal(url.searchParams.get("to"), "ko");
+    const body: { Text: string }[] = JSON.parse(String(init?.body));
+    assert.ok(body.every(({ Text }) => !/privateIdentifier|localOnly|src\/private|previous reasoning/.test(Text)));
+    return Response.json(body.map(({ Text }) => ({
+      translations: [{ text: Text.replace("Check", "확인").replace("Inspect", "검토") }],
+    })));
+  }, settings);
+  const destination = canonicalCredentialDestination(settings.provider, settings.baseUrl)!;
+  // Credential resolution is confined to the Azure destination, regardless of the daemon's OpenAI configuration.
+  const resolveKey = t.mock.method(credentials, "resolveApiKey", () => null);
+  const unavailable = await translator.translateOnce({ text: source });
+  assert.ok(!unavailable.ok && unavailable.code === "not_configured");
+  assert.deepEqual(resolveKey.mock.calls.map(({ arguments: args }) => args[0]), [
+    { destination, apiKeyEnvVar: "AZURE_TRANSLATOR_KEY", allowEnv: true },
+  ]);
+  resolveKey.mock.restore();
+  assert.equal(requests, 0);
+  credentials.setStoredKey(destination, settings, "azure-fixture-key");
+
+  const translated = await translator.translateOnce({ text: source, contextHint: "previous reasoning" });
+  assert.ok(translated.ok && translated.complete);
+  assert.equal(translated.translatedText, resultText);
+  assert.equal(translated.provider, "azure-translator");
+  assert.equal(requests, 2);
+  const cached = await translator.translateOnce({ text: source, contextHint: "different context" });
+  assert.ok(cached.ok && cached.fromCache);
+  assert.equal(cached.translatedText, resultText);
+  assert.equal(requests, 2);
+  assert.deepEqual(await translator.lookupCache([source.trim()]), [{ hit: false }]);
+});
+
+test("Azure returns original lines when protection fails and leaves the result uncached", async (t) => {
+  const settings = azureSettings;
+  const source = "- Inspect `localName\nlongSuffix`\n- Continue";
+  const { translator, credentials } = await makeTranslator(t, async () => Response.json([
+    { translations: [{ text: "<div>검토 __PT_0___</div>" }] },
+    { translations: [{ text: "<div>계속</div>" }] },
+  ]), settings);
+  credentials.setStoredKey(canonicalCredentialDestination(settings.provider, settings.baseUrl)!, settings, "azure-fixture-key");
+  const result = await translator.translateOnce({ text: source });
+  assert.ok(result.ok);
+  assert.equal(result.complete, false);
+  assert.equal(result.translatedText, "- Inspect `localName\nlongSuffix`\n- 계속");
+  assert.deepEqual(await translator.lookupCache([source]), [{ hit: false }]);
+});
+
+test("Azure never sends the stored key to a different proxy route and never retries exhausted free quota", async (t) => {
+  const settings = {
+    ...azureSettings, baseUrl: "https://proxy.example.test", apiKeyEnvVar: "",
+  };
+  const alternate = { ...settings, baseUrl: settings.baseUrl + "/translator/text/v3.0" };
+  const destination = canonicalCredentialDestination(settings.provider, settings.baseUrl)!;
+  const alternateDestination = canonicalCredentialDestination(alternate.provider, alternate.baseUrl)!;
+  let requests = 0;
+  const { translator, credentials } = await makeTranslator(t, async (url, init) => {
+    requests += 1;
+    assert.equal(new URL(String(url)).pathname, "/translator/text/v3.0/translate");
+    assert.equal(new Headers(init?.headers).get("ocp-apim-subscription-key"), "separate-azure-fixture");
+    return Response.json({ error: { code: 403001 } }, { status: 403 });
+  }, settings);
+  credentials.setStoredKey(destination, settings, "root-azure-fixture");
+  translator.updateSettings(alternate);
+  const unavailable = await translator.translateOnce({ text });
+  assert.ok(!unavailable.ok && unavailable.code === "not_configured");
+  assert.equal(requests, 0);
+  credentials.setStoredKey(alternateDestination, alternate, "separate-azure-fixture");
+  const exhausted = await translator.translateOnce({ text });
+  assert.ok(!exhausted.ok && exhausted.code === "rate_limited");
+  assert.equal(exhausted.statusCode, 403);
+  assert.equal(exhausted.retryable, false);
+  assert.equal(requests, 1);
+});
+
 function sourceText(init?: RequestInit): string {
   return JSON.parse(String(init?.body)).messages[1].content;
 }

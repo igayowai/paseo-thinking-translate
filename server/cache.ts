@@ -37,8 +37,8 @@ interface DiskSnapshot {
 
 export function makeCacheKey(input: CacheIdentity): string {
   const trimmed = input.text.trim();
-  const text = input.text.length === trimmed.length
-    ? trimmed
+  const text = input.provider === "azure-translator" || input.text.length === trimmed.length
+    ? input.text
     : splitTranslationSource(input.text).map((fragment) => fragment.text).join("");
   return createHash("sha256").update(JSON.stringify([
     2, text, input.targetLanguage, input.provider, input.model, input.customPrompt,

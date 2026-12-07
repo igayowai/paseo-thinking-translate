@@ -34,7 +34,6 @@ import {
   defaultBaseUrlForProvider,
   defaultModelForProvider,
   isEnvVarApprovedForDestination,
-  isValidEndpointUrl,
   PROVIDER_PRESETS,
   TARGET_LANGUAGES,
   TARGET_LANGUAGE_NAMES,
@@ -327,12 +326,13 @@ function ReadySettingsContent({
     (nextProvider: ProviderKind) => {
       const prevDefaultUrl = defaultBaseUrlForProvider(draft.provider);
       const prevDefaultModel = defaultModelForProvider(draft.provider);
+      const changesRegionField = (draft.provider === "azure-translator") !== (nextProvider === "azure-translator");
       const nextUrl =
         !draft.baseUrl.trim() || draft.baseUrl.trim() === prevDefaultUrl
           ? defaultBaseUrlForProvider(nextProvider)
           : draft.baseUrl;
       const nextModel =
-        !draft.model.trim() || draft.model.trim() === prevDefaultModel
+        changesRegionField || !draft.model.trim() || draft.model.trim() === prevDefaultModel
           ? defaultModelForProvider(nextProvider)
           : draft.model;
       const nextEnvVar = resolveApiKeyEnvVarForEndpointChange({
@@ -392,14 +392,14 @@ function ReadySettingsContent({
     setTimeoutError(null);
 
     const nextBaseUrl = draft.baseUrl.trim() || defaultBaseUrlForProvider(draft.provider);
-    if (draft.provider !== "google-free" && !isValidEndpointUrl(nextBaseUrl)) {
-      setBaseUrlError(t("settings.provider.baseUrlInvalid"));
+    const nextDestination = canonicalCredentialDestination(draft.provider, nextBaseUrl);
+    if (!nextDestination) {
+      setBaseUrlError(t(draft.provider === "azure-translator" ? "settings.provider.azureBaseUrlInvalid" : "settings.provider.baseUrlInvalid"));
       return;
     }
     setBaseUrlError(null);
 
     const nextEnvVar = draft.apiKeyEnvVar.trim();
-    const nextDestination = canonicalCredentialDestination(draft.provider, nextBaseUrl);
     const nextModel = draft.model.trim() || defaultModelForProvider(draft.provider);
 
     const nextValues: TranslationSettingsValues = {
@@ -408,8 +408,8 @@ function ReadySettingsContent({
       baseUrl: nextBaseUrl,
       model: nextModel,
       apiKeyEnvVar: nextEnvVar,
-      apiKeyEnvVarDestination: nextEnvVar && nextDestination ? nextDestination : "",
-      apiKeyEnvVarApprovedName: nextEnvVar && nextDestination ? nextEnvVar : "",
+      apiKeyEnvVarDestination: nextEnvVar ? nextDestination : "",
+      apiKeyEnvVarApprovedName: nextEnvVar,
       timeoutMs: parsedTimeout,
       customPrompt: draft.customPrompt,
     };
@@ -560,6 +560,11 @@ function ReadySettingsContent({
     setTimeoutError(null);
 
     const requestDestination = draftDestination;
+    if (!requestDestination) {
+      setBaseUrlError(t(draft.provider === "azure-translator" ? "settings.provider.azureBaseUrlInvalid" : "settings.provider.baseUrlInvalid"));
+      return;
+    }
+    setBaseUrlError(null);
     const seq = testSeqRef.current + 1;
     testSeqRef.current = seq;
     setTesting(true);
@@ -703,12 +708,14 @@ function ReadySettingsContent({
     () =>
       [
         { value: "openai-compatible", label: t("settings.provider.providerOpenAi") },
+        { value: "azure-translator", label: t("settings.provider.providerAzure") },
         { value: "anthropic", label: t("settings.provider.providerAnthropic") },
         { value: "gemini", label: t("settings.provider.providerGemini") },
         { value: "google-free", label: t("settings.provider.providerGoogleFree") },
       ] as const,
     [t],
   );
+  const isAzure = draft.provider === "azure-translator";
 
   const credentialSummary = useMemo(() => {
     if (draft.provider !== "google-free" && !draftDestination) {
@@ -1036,9 +1043,9 @@ function ReadySettingsContent({
 
           <SettingsInput
             ref={modelRef}
-            label={t("settings.provider.modelLabel")}
-            hint={t("settings.provider.modelHint")}
-            placeholder={t("settings.provider.modelPlaceholder")}
+            label={t(isAzure ? "settings.provider.regionLabel" : "settings.provider.modelLabel")}
+            hint={t(isAzure ? "settings.provider.regionHint" : "settings.provider.modelHint")}
+            placeholder={t(isAzure ? "settings.provider.regionPlaceholder" : "settings.provider.modelPlaceholder")}
             initialValue={draft.model}
             disabled={settings.saving}
             onChangeText={(model) => setDraft((current) => ({ ...current, model }))}

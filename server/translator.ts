@@ -13,7 +13,7 @@ import { makeCacheKey, TranslationCache } from "./cache.ts";
 import { CredentialStore } from "./credentials.ts";
 import { detectLanguage } from "./language-detect.ts";
 import { streamProvider, TranslationError, type ProviderRequest } from "./providers.ts";
-import { splitTextByBudget, splitTranslationSource } from "./text.ts";
+import { splitFencedCode, splitTextByBudget, splitTranslationSource } from "./text.ts";
 
 const TEXT_LIMIT = 4000;
 const MAX_RETRIES = 2;
@@ -352,15 +352,17 @@ export class Translator {
       for (const subscriber of shared.subscribers) subscriber.receive?.(delta, shared.text);
     };
     let allPiecesComplete = true;
-    for (const piece of translationPieces(text)) {
-      const trimmed = piece.text.trim();
-      if (!trimmed || piece.fenced) {
+    const azure = settings.provider === "azure-translator";
+    // Azure must see whole lines so it can protect tokens before splitting a long line.
+    for (const piece of azure ? splitFencedCode(text) : translationPieces(text)) {
+      const source = azure ? piece.text : piece.text.trim();
+      if (!source.trim() || piece.fenced) {
         emit(piece.text);
         continue;
       }
-      const offset = piece.text.indexOf(trimmed);
+      const offset = piece.text.indexOf(source);
       let prefix = piece.text.slice(0, offset);
-      const request = { ...settings, text: trimmed, targetLanguage, apiKey, contextHint, signal };
+      const request = { ...settings, text: source, targetLanguage, apiKey, contextHint, signal };
       for (let retries = 0; ; retries += 1) {
         let attemptEmitted = false;
         try {
@@ -376,7 +378,7 @@ export class Translator {
           await delay(error.retryAfterMs ?? (250 * 2 ** retries + Math.floor(Math.random() * 100)), undefined, { signal });
         }
       }
-      emit(piece.text.slice(offset + trimmed.length));
+      emit(piece.text.slice(offset + source.length));
     }
     return allPiecesComplete;
   }

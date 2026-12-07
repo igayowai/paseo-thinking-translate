@@ -33,11 +33,11 @@ const INVALID_SECRETS_FILE = "Stored credentials file is corrupted or uses an un
 export function redactSecrets(text: string, secrets: readonly (string | null | undefined)[] = []): string {
   let result = text
     .replace(
-      /(["'](?:authorization|proxy-authorization|x-api-key|x-goog-api-key|api[-_]?key)["']\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s}]+)/gi,
+      /(["'](?:authorization|proxy-authorization|x-api-key|x-goog-api-key|ocp-apim-subscription-key|api[-_]?key)["']\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s}]+)/gi,
       `$1"${REDACTED}"`,
     )
     .replace(
-      /(\b(?:authorization|proxy-authorization|x-api-key|x-goog-api-key|api[-_]?key)\s*[:=]\s*)[^\r\n]*/gi,
+      /(\b(?:authorization|proxy-authorization|x-api-key|x-goog-api-key|ocp-apim-subscription-key|api[-_]?key)\s*[:=]\s*)[^\r\n]*/gi,
       `$1${REDACTED}`,
     )
     .replace(/([?&](?:key|token|access_token|api[-_]?key)=)[^&#\s]+/gi, `$1${REDACTED}`)

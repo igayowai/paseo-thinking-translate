@@ -89,6 +89,253 @@ test("OpenAI permits a genuine loopback without credentials and accepts a JSON c
   await assert.rejects(collect({ ...options, baseUrl: "file:///etc/hosts" }, fetcher), { code: "invalid_request" });
 });
 
+const azure = {
+  ...options, provider: "azure-translator", baseUrl: "https://api.cognitive.microsofttranslator.com",
+  model: "global", targetLanguage: "ko",
+} as const;
+
+function azureReply(texts: string[]): Response {
+  return Response.json(texts.map((text) => ({ translations: [{ text }] })));
+}
+
+test("Azure selects global and regional headers, normalized endpoints, and v3 language codes", async () => {
+  const custom = "https://resource.cognitiveservices.azure.com";
+  const globalEndpoint = azure.baseUrl + "/translate";
+  const customEndpoint = custom + "/translator/text/v3.0/translate";
+  const cases = [
+    [azure.baseUrl, "global", "ko", "ko", globalEndpoint, null],
+    [azure.baseUrl + "/translate///?to=ja&api-version=2", " GLOBAL ", "zh-CN", "zh-Hans", globalEndpoint, null],
+    [custom, " koreacentral ", "zh-TW", "zh-Hant", customEndpoint, "koreacentral"],
+    [custom + "/translator/text/v3.0/", "  ", "ko", "ko", customEndpoint, null],
+    [customEndpoint, "eastus", "en", "en", customEndpoint, "eastus"],
+    ["https://gateway.example.test/api", "global", "ko", "ko", "https://gateway.example.test/api/translate", null],
+    ["https://gateway.example.test/api/translator/text/v3.0", "global", "ko", "ko", "https://gateway.example.test/api/translator/text/v3.0/translate", null],
+    ["https://gateway.example.test/api/translator/text/v3.0/translate/", "global", "ko", "ko", "https://gateway.example.test/api/translator/text/v3.0/translate", null],
+  ] as const;
+  for (const [baseUrl, model, targetLanguage, to, endpoint, region] of cases) {
+    const fetcher: typeof fetch = async (request, init) => {
+      const url = new URL(String(request));
+      assert.equal(url.origin + url.pathname, endpoint);
+      assert.deepEqual(url.searchParams.getAll("to"), [to]);
+      assert.equal(url.searchParams.get("api-version"), "3.0");
+      assert.equal(url.searchParams.get("textType"), "html");
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("ocp-apim-subscription-key"), secret);
+      assert.equal(headers.get("ocp-apim-subscription-region"), region);
+      assert.equal(headers.get("content-type"), "application/json; charset=utf-8");
+      assert.equal(headers.has("authorization"), false);
+      assert.equal(init?.method, "POST");
+      assert.equal(init?.redirect, "error");
+      assert.deepEqual(JSON.parse(String(init?.body)), [{ Text: "<div>" + azure.text + "</div>" }]);
+      return azureReply(["<div>번역</div>"]);
+    };
+    assert.equal((await collect({ ...azure, baseUrl, model, targetLanguage }, fetcher)).join(""), "번역");
+  }
+});
+
+test("Azure blocks remote HTTP before sending a request and accepts the three loopback hosts", async () => {
+  let requested = 0;
+  const fetcher: typeof fetch = async (request, init) => {
+    requested += 1;
+    const url = new URL(String(request));
+    assert.equal(url.protocol, "http:");
+    assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+    assert.equal(url.pathname, "/translate");
+    assert.equal(new Headers(init?.headers).get("ocp-apim-subscription-key"), secret);
+    return azureReply([" 번역 "]);
+  };
+  for (const baseUrl of [
+    "http://example.com", "http://localhost.example.com", "http://resource.cognitiveservices.azure.com",
+    "http://192.168.0.21", "https://name:password@example.test",
+  ]) {
+    await assert.rejects(collect({ ...azure, baseUrl }, fetcher), { code: "invalid_request" });
+  }
+  assert.equal(requested, 0);
+  for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
+    assert.equal((await collect({ ...azure, baseUrl: "http://" + host + ":9090" }, fetcher)).join(""), "번역");
+  }
+  assert.equal(requested, 3);
+});
+
+test("Azure validates keys and recognizes JSON error codes without exposing upstream messages", async () => {
+  let calls = 0;
+  const fetcher: typeof fetch = async () => {
+    calls += 1;
+    return Response.json({ error: { code: 401000, message: "Ocp-Apim-Subscription-Key: " + secret } });
+  };
+  for (const apiKey of [null, "", "   "]) {
+    await assert.rejects(collect({ ...azure, apiKey }, fetcher), { code: "not_configured" });
+  }
+  for (const apiKey of ["bad\nheader", "비밀키"]) {
+    await assert.rejects(collect({ ...azure, apiKey }, fetcher), { code: "invalid_request" });
+  }
+  assert.equal(calls, 0);
+  await assert.rejects(collect(azure, fetcher), (error: unknown) => {
+    assert.ok(error instanceof TranslationError);
+    assert.equal(error.code, "auth_failed");
+    assert.equal(error.statusCode, 401);
+    assert.ok(!error.message.includes(secret));
+    return true;
+  });
+  await assert.rejects(collect(azure, async () => azureReply([])), { code: "upstream_error" });
+  await assert.rejects(collect(azure, async () => Response.json([{ translations: [] }])), { code: "upstream_error" });
+});
+
+test("Azure maps exhausted free quota and retryable request limits from HTTP error bodies", async () => {
+  await assert.rejects(collect(azure, async () => Response.json({
+    error: { code: 403001, message: "Key: " + secret },
+  }, { status: 403 })), {
+    code: "rate_limited", message: "Azure Translator free quota was exceeded.", statusCode: 403, retryable: false,
+  });
+  for (const code of [429000, "429001", 429002]) {
+    await assert.rejects(collect(azure, async () => Response.json({
+      error: { code, message: "Key: " + secret },
+    }, { status: 429, headers: { "retry-after": "2" } })), {
+      code: "rate_limited", statusCode: 429, retryable: true, retryAfterMs: 2000,
+    });
+  }
+  await assert.rejects(collect(azure, async () => Response.json({
+    error: { code: 403000, message: "Forbidden" },
+  }, { status: 403 })), { code: "auth_failed", statusCode: 403, retryable: false });
+  await assert.rejects(collect(azure, async () => new Response("Non-JSON gateway error", { status: 429 })), {
+    code: "rate_limited", statusCode: 429, retryable: true,
+  });
+});
+
+test("Azure masks URLs and paths and restores exact code, Markdown markers, whitespace, and entities", async () => {
+  const tokens = [
+    "``inspect(`key`)``", "`NESTED_VALUE`", "https://example.test/hidden?q=k&n=v", "file:///C:/private/hidden.log",
+    "C:\\secret\\nested.txt", "src/설정/hidden.ts#L9-L14", "../private/nested", "/usr/local/bin",
+    '"C:\\Private Folder\\hidden.txt"', "\\\\host\\share\\hidden.txt", "__PT_12__",
+  ];
+  const line1 = "> 1. ## Check " + tokens.slice(0, 4).join(" ") + ' & <tag> "values"  ';
+  const line2 = "  - Review " + tokens.slice(4).join(" ");
+  const text = line1 + "\r\n \r\n" + line2 + "\r+ Finish\n";
+  const fetcher: typeof fetch = async (_request, init) => {
+    const body: { Text: string }[] = JSON.parse(String(init?.body));
+    assert.equal(body.length, 3);
+    assert.equal(body[0].Text.match(/class="notranslate"/g)?.length, 4);
+    assert.equal(body[1].Text.match(/class="notranslate"/g)?.length, 7);
+    for (const token of tokens.slice(0, -1)) assert.ok(!body.some(({ Text }) => Text.includes(token)), token);
+    assert.ok(!body.some(({ Text }) => Text.includes("__PT_12__")));
+    assert.ok(!body[0].Text.includes("> 1. ##") && !body[1].Text.includes("  - "));
+    assert.ok(body[0].Text.includes("&amp; &lt;tag&gt; &quot;values&quot;"));
+    return azureReply([
+      body[0].Text.replace("Check", "확인").replace(/<\/div>$/, " &#39;a&#39; &#44032;&#x1F4E6; &amp;lt;</div>"),
+      body[1].Text.replace("Review", "검토").replace(/<\/?div>/g, "").replace(/<\/?span\b[^>]*>/g, ""),
+      body[2].Text.replace("Finish", "완료"),
+    ]);
+  };
+  assert.equal((await collect({ ...azure, text }, fetcher)).join(""),
+    line1.replace("Check", "확인").trimEnd() + " 'a' 가📦 &lt;  \r\n \r\n" +
+    line2.replace("Review", "검토") + "\r+ 완료\n");
+});
+
+test("Azure falls back only on lines with dropped, duplicated, or corrupted placeholders", async () => {
+  const text = "- Missing `first`\n- Duplicated `second`\n- Corrupted `third`\n- Keep `fourth`";
+  const statuses: boolean[] = [];
+  const fetcher: typeof fetch = async (_request, init) => {
+    const body: { Text: string }[] = JSON.parse(String(init?.body));
+    return azureReply([
+      "<div>누락</div>",
+      body[1].Text.replace("Duplicated", "복제").replace("__PT_0__", "__PT_0____PT_0__"),
+      body[2].Text.replace("Corrupted", "손상").replace("__PT_0__", "__PT_9__"),
+      body[3].Text.replace("Keep", "유지"),
+    ]);
+  };
+  assert.equal((await collect({
+    ...azure, text, onCompleteStatus: (complete) => statuses.push(complete),
+  }, fetcher)).join(""), text.replace("Keep", "유지"));
+  assert.deepEqual(statuses, [false]);
+});
+
+test("Azure protects paths in Markdown angle brackets and decodes placeholders encoded inside spans", async () => {
+  const text = ">> 2) Open [source](</srv/private/fixture>) or <D:\\Temp\\fixture> beside <b>label</b>";
+  let received = "";
+  const response = await collect({ ...azure, text }, async (_request, init) => {
+    received = JSON.parse(String(init?.body))[0].Text;
+    return azureReply([received.replace("Open", "열기").replaceAll("__PT_", "&#95;&#x5f;PT_")]);
+  });
+  assert.equal(response.join(""), text.replace("Open", "열기"));
+  assert.ok(received.startsWith("<div>Open"));
+  assert.ok(received.includes("&lt;b&gt;label&lt;/b&gt;"));
+  assert.ok(!/private|fixture/.test(received));
+});
+
+test("Azure protects multiline code, balanced URL parentheses and standalone filenames before splitting lines", async () => {
+  const inline = "``privateValue + `raw`\r\n  secretArgument``";
+  const wiki = "https://en.example.org/wiki/Function_(mathematics)";
+  const repo = "https://code.example.org/repo/tree/features/entry(main)/index.ts";
+  const plain = "https://example.org/page";
+  const filenames = "package.json tsconfig.client.json index.client.tsx:10:5 README.md#L10-L20 Cargo.toml .env.local.";
+  const text = "## Inspect " + inline + " before continuing.\n- Read " + wiki + " via [source](" + repo +
+    ") and [next](" + plain + ").\r- Open " + filenames;
+  const reply = await collect({ ...azure, text }, async (_request, init) => {
+    const rows: { Text: string }[] = JSON.parse(String(init?.body));
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].Text.match(/class="notranslate"/g)?.length, 1);
+    assert.ok(!rows[0].Text.includes("privateValue") && !rows[0].Text.includes("secretArgument"));
+    assert.equal(rows[1].Text.match(/class="notranslate"/g)?.length, 3);
+    assert.ok(rows[1].Text.includes("[source](<span") && rows[1].Text.includes("__PT_1__</span>)"));
+    assert.ok(rows[1].Text.includes("[next](<span") && rows[1].Text.includes("__PT_2__</span>)"));
+    assert.ok(!/mathematics|entry\(main\)|example\.org/.test(rows[1].Text));
+    assert.equal(rows[2].Text.match(/class="notranslate"/g)?.length, 6);
+    assert.ok(!/package\.json|tsconfig\.client|index\.client|README|Cargo|\.env|:10:5|#L10/.test(rows[2].Text));
+    assert.ok(rows[2].Text.endsWith("</span>.</div>"));
+    return azureReply(rows.map(({ Text }) => Text.replace("Inspect", "확인").replace("Read", "읽기").replace("Open", "열기")));
+  });
+  assert.equal(reply.join(""), text.replace("Inspect", "확인").replace("Read", "읽기").replace("Open", "열기"));
+});
+
+test("Azure keeps unmatched backticks from pairing across blank paragraphs or separate list items", async () => {
+  const text = "First `unclosed\r\n \r\n- Second opens `again\n- Third closes`";
+  const reply = await collect({ ...azure, text }, async (_request, init) => {
+    const rows: { Text: string }[] = JSON.parse(String(init?.body));
+    assert.equal(rows.length, 3);
+    assert.ok(rows.every(({ Text }) => !Text.includes("notranslate")));
+    return azureReply(rows.map(({ Text }) => Text));
+  });
+  assert.equal(reply.join(""), text);
+});
+
+test("Azure rejects malformed bare tokens, allows adjacent spans, and restores marker text literally", async () => {
+  const text = "- First `ab`\n- Second `cd`\n- Third `ef`\n- Keep `gh`__PT_source";
+  const statuses: boolean[] = [];
+  const reply = await collect({
+    ...azure, text, onCompleteStatus: (complete) => statuses.push(complete),
+  }, async (_request, init) => {
+    const rows: { Text: string }[] = JSON.parse(String(init?.body));
+    assert.ok(rows[3].Text.includes("__PT_0__</span><span"));
+    assert.ok(!rows[3].Text.includes("__PT_source"));
+    return azureReply([
+      "<div>첫 줄 __PT_0___</div>",
+      "<div>둘째 줄 ___PT_0__</div>",
+      "<div>셋째 줄 __PT_0__ __PT_broken</div>",
+      rows[3].Text.replace("Keep", "유지"),
+    ]);
+  });
+  assert.equal(reply.join(""), text.replace("Keep", "유지"));
+  assert.deepEqual(statuses, [false]);
+});
+
+test("Azure respects item and HTML character limits even when a single line is oversized", async () => {
+  const token = "`" + "private".repeat(1800) + "`";
+  const longLine = "## " + "&".repeat(1900) + " " + token + " " + "📦".repeat(4600);
+  const text = Array(110).fill("- Short").concat(longLine).join("\n");
+  const itemCounts: number[] = [];
+  const fetcher: typeof fetch = async (_request, init) => {
+    const body: { Text: string }[] = JSON.parse(String(init?.body));
+    itemCounts.push(body.length);
+    assert.ok(body.length > 0 && body.length <= 100);
+    assert.ok(body.reduce((sum, { Text }) => sum + Text.length, 0) <= 9000);
+    assert.ok(body.every(({ Text }) => Text.startsWith("<div>") && Text.endsWith("</div>") && !Text.includes("private")));
+    return azureReply(body.map(({ Text }) => Text));
+  };
+  assert.equal((await collect({ ...azure, text }, fetcher)).join(""), text);
+  assert.equal(itemCounts[0], 100);
+  assert.ok(itemCounts.length >= 3);
+});
+
 test("Anthropic normalizes the versioned endpoint and reads only text events and content blocks", async () => {
   const input = { ...options, provider: "anthropic", baseUrl: "https://example.test/proxy/v1/" } as const;
   const fetcher: typeof fetch = async (request, init) => {

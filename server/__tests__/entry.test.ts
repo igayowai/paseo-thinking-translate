@@ -63,8 +63,12 @@ test("the plugin registers all eleven contracts and uses a settings update that 
   read({ status: "ready", revision: "1", values: DEFAULT_TRANSLATION_SETTINGS });
 
   const requests: string[] = [];
-  t.mock.method(globalThis, "fetch", async (request: URL) => {
+  t.mock.method(globalThis, "fetch", async (request: URL, init?: RequestInit) => {
     requests.push(String(request));
+    if (request.hostname === "api.cognitive.microsofttranslator.com") {
+      assert.equal(new Headers(init?.headers).get("ocp-apim-subscription-key"), "fixture-azure-key");
+      return Response.json([{ translations: [{ text: "<div>译文</div>" }] }]);
+    }
     return Response.json({ choices: [{ message: { content: "译文" } }] });
   });
   assert.equal(CredentialStatusSchema.parse(await call("credential.status", {})).effectiveSource, "none");
@@ -91,6 +95,23 @@ test("the plugin registers all eleven contracts and uses a settings update that 
   assert.deepEqual(requests, Array(2).fill("http://localhost:1234/v1/chat/completions"));
   assert.equal(CacheStatsSchema.parse(await call("cache.stats", {})).hits, 2);
   assert.equal(CacheStatsSchema.parse(await call("cache.clear", {})).memoryEntries, 0);
+
+  const azure = {
+    provider: "azure-translator", baseUrl: "https://api.cognitive.microsofttranslator.com",
+    model: "global", apiKeyEnvVar: "",
+  } as const;
+  const azureCredential = CredentialStatusSchema.parse(await call("credential.set", { ...azure, apiKey: "fixture-azure-key" }));
+  assert.equal(azureCredential.effectiveSource, "stored");
+  assert.equal(azureCredential.destination, "azure-translator:" + azure.baseUrl);
+  const unsaved = translationTestConnectionOutputSchema.parse(await call("translation.test_connection", azure));
+  assert.ok(!unsaved.ok && unsaved.code === "not_configured");
+  assert.equal(requests.length, 2);
+
+  update({ status: "ready", revision: "3", values: { ...values, ...azure } });
+  const azureTest = translationTestConnectionOutputSchema.parse(await call("translation.test_connection", {}));
+  assert.ok(azureTest.ok, azureTest.ok ? undefined : azureTest.message);
+  assert.equal(azureTest.sampleOutput, "译文");
+  assert.equal(requests[2], azure.baseUrl + "/translate?api-version=3.0&to=zh-Hans&textType=html");
 
   assert.equal(VividCompatStatusSchema.parse(await call("compat.status", {})).vividInstalled, false);
   await writeFile(join(root, "config.json"), JSON.stringify({

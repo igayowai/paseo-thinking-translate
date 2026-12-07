@@ -12,7 +12,8 @@ import { CredentialStore, redactSecrets } from "../credentials.ts";
 import { pluginDataDirectory } from "../storage.ts";
 import {
   canonicalCredentialDestination, computeTranslationProfileFingerprint, DEFAULT_TRANSLATION_SETTINGS,
-  isEnvVarApprovedForDestination, isLocalEndpointUrl, isValidEndpointUrl, normalizeCacheBaseUrl,
+  defaultBaseUrlForProvider, defaultModelForProvider, isEnvVarApprovedForDestination, isLocalEndpointUrl,
+  isValidEndpointUrl, normalizeCacheBaseUrl, PROVIDER_PRESETS, translationSettingsSchema,
 } from "../../shared/settings.ts";
 
 async function createTemp(t: TestContext): Promise<string> {
@@ -20,6 +21,29 @@ async function createTemp(t: TestContext): Promise<string> {
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
+
+test("offers the Azure preset and preserves the upstream settings defaults", () => {
+  const defaults = DEFAULT_TRANSLATION_SETTINGS;
+  assert.equal(PROVIDER_PRESETS[0].id, "openai");
+  const preset = PROVIDER_PRESETS.find(({ id }) => id === "azure")!;
+  assert.deepEqual(preset, {
+    id: "azure", label: "Azure Translator (Free 2M)", provider: "azure-translator",
+    baseUrl: "https://api.cognitive.microsofttranslator.com", model: "global",
+    apiKeyEnvVar: "AZURE_TRANSLATOR_KEY", requiresApiKey: true,
+  });
+  assert.equal(defaults.targetLanguage, "zh-CN");
+  assert.equal(defaults.provider, "openai-compatible");
+  assert.equal(defaults.baseUrl, "https://api.openai.com/v1");
+  assert.equal(defaults.model, "gpt-4.1-mini");
+  assert.equal(defaults.apiKeyEnvVar, "OPENAI_API_KEY");
+  assert.equal(defaultBaseUrlForProvider(preset.provider), preset.baseUrl);
+  assert.equal(defaultModelForProvider(preset.provider), preset.model);
+  const saved = {
+    targetLanguage: "zh-TW", provider: preset.provider, baseUrl: preset.baseUrl,
+    model: "eastus", apiKeyEnvVar: preset.apiKeyEnvVar,
+  } as const;
+  assert.deepEqual(translationSettingsSchema.parse(saved), { ...defaults, ...saved });
+});
 
 test("canonicalizes destinations and approves only their matching environment variables", () => {
   const openai = "openai-compatible:https://api.openai.com/v1";
@@ -30,6 +54,17 @@ test("canonicalizes destinations and approves only their matching environment va
   assert.equal(canonicalCredentialDestination("openai-compatible", "ftp://api.example.test/v1"), null);
   assert.equal(canonicalCredentialDestination("openai-compatible", "https://user:password@api.example.test/v1"), null);
   assert.equal(canonicalCredentialDestination("google-free", "not a URL"), "google-free:https://translate.googleapis.com");
+  const azureHost = "https://resource.cognitiveservices.azure.com";
+  for (const suffix of ["", "/translate", "/translator/text/v3.0/", "/translator/text/v3.0/translate///?x=1#hash"]) {
+    assert.equal(canonicalCredentialDestination("azure-translator", azureHost + "/proxy" + suffix), "azure-translator:" + azureHost + "/proxy");
+  }
+  assert.equal(isEnvVarApprovedForDestination({
+    provider: "azure-translator", baseUrl: "https://api.cognitive.microsofttranslator.com/translate",
+    apiKeyEnvVar: "AZURE_TRANSLATOR_KEY", approvedDestination: "",
+  }), true);
+  assert.equal(isEnvVarApprovedForDestination({
+    provider: "azure-translator", baseUrl: azureHost, apiKeyEnvVar: "AZURE_TRANSLATOR_KEY", approvedDestination: "",
+  }), false);
 
   assert.equal(isEnvVarApprovedForDestination({ provider: "openai-compatible", baseUrl: "https://api.openai.com/v1", apiKeyEnvVar: "OPENAI_API_KEY", approvedDestination: "" }), true);
   assert.equal(isEnvVarApprovedForDestination({ provider: "openai-compatible", baseUrl: "https://untrusted.example/v1", apiKeyEnvVar: "OPENAI_API_KEY", approvedDestination: "" }), false);
@@ -64,6 +99,25 @@ test("shares strict endpoint validation and case-sensitive profile normalization
   assert.notEqual(computeTranslationProfileFingerprint({ ...profile, skipSameLanguage: false }), fingerprint);
 });
 
+test("scopes Azure credentials to the actual proxy route and rejects remote HTTP", () => {
+  const proxy = "https://gateway.example.test/prefix";
+  const versioned = proxy + "/translator/text/v3.0";
+  const provider = "azure-translator";
+  const rootDestination = canonicalCredentialDestination(provider, proxy);
+  const versionedDestination = canonicalCredentialDestination(provider, versioned);
+  assert.equal(rootDestination, "azure-translator:" + proxy);
+  assert.equal(versionedDestination, "azure-translator:" + versioned);
+  assert.equal(canonicalCredentialDestination(provider, proxy + "/translate///"), rootDestination);
+  assert.equal(canonicalCredentialDestination(provider, versioned + "/translate/?api-version=3.0#fragment"), versionedDestination);
+  assert.equal(isEnvVarApprovedForDestination({
+    provider, baseUrl: versioned, apiKeyEnvVar: "TEST_AZURE_KEY", approvedDestination: rootDestination!,
+  }), false);
+  assert.equal(canonicalCredentialDestination(provider, "http://example.com"), null);
+  assert.equal(canonicalCredentialDestination(provider, "http://localhost.example.com"), null);
+  assert.equal(canonicalCredentialDestination(provider, "http://[::1]:4321/translate"), "azure-translator:http://[::1]:4321");
+  assert.equal(canonicalCredentialDestination("openai-compatible", "http://example.com/v1"), "openai-compatible:http://example.com/v1");
+});
+
 test("stores v2 credentials privately and isolates every destination", async (t) => {
   const root = await createTemp(t);
   const envVar = "THINKING_TRANSLATE_TEST_KEY";
@@ -94,8 +148,11 @@ test("stores v2 credentials privately and isolates every destination", async (t)
   const fakeKey = "sk-destination-a-1234";
   credentials.setStoredKey(destinationA, { provider: "openai-compatible", baseUrl: "https://api.openai.com/v1" }, ` ${fakeKey} `);
   const filename = join(directory, "secrets.json");
-  assert.equal((await stat(directory)).mode & 0o777, 0o700);
-  assert.equal((await stat(filename)).mode & 0o777, 0o600);
+  // Windows only exposes a write permission bit through chmod, without owner/group distinctions.
+  if (process.platform !== "win32") {
+    assert.equal((await stat(directory)).mode & 0o777, 0o700);
+    assert.equal((await stat(filename)).mode & 0o777, 0o600);
+  }
   assert.deepEqual(await readdir(directory), ["secrets.json"]);
   assert.equal(credentials.getStoredKey(destinationA), fakeKey);
   assert.equal(credentials.getStoredKey(destinationB), null);
@@ -109,9 +166,11 @@ test("stores v2 credentials privately and isolates every destination", async (t)
   credentials.setStoredKey(destinationB, { provider: "openai-compatible", baseUrl: "https://untrusted.example/v1" }, "sk-destination-b-5678");
   assert.equal(credentials.getStoredKey(destinationB), "sk-destination-b-5678");
 
-  await chmod(filename, 0o644);
-  assert.equal(credentials.getStoredKey(destinationA), fakeKey);
-  assert.equal((await stat(filename)).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    await chmod(filename, 0o644);
+    assert.equal(credentials.getStoredKey(destinationA), fakeKey);
+    assert.equal((await stat(filename)).mode & 0o777, 0o600);
+  }
   credentials.clearStoredKey(destinationA);
   assert.equal(credentials.getStoredKey(destinationA), null);
   assert.equal(credentials.getStoredKey(destinationB), "sk-destination-b-5678");
@@ -190,15 +249,16 @@ test("caches credential file reads, repairs only changed permissions, and versio
     assert.equal(store.getStoredKey(destination), "fixture-first-key");
     assert.equal(store.getStoredKey(destination), "fixture-first-key");
     assert.equal(read.mock.callCount(), 1);
-    assert.equal(directoryMode.mock.callCount(), 0);
-    assert.equal(fileMode.mock.callCount(), 0);
-
-    await chmod(root, 0o755);
-    await chmod(filename, 0o644);
-    assert.equal(store.getStoredKey(destination), "fixture-first-key");
-    assert.equal(read.mock.callCount(), 1);
-    assert.equal(directoryMode.mock.callCount(), 1);
-    assert.equal(fileMode.mock.callCount(), 1);
+    if (process.platform !== "win32") {
+      assert.equal(directoryMode.mock.callCount(), 0);
+      assert.equal(fileMode.mock.callCount(), 0);
+      await chmod(root, 0o755);
+      await chmod(filename, 0o644);
+      assert.equal(store.getStoredKey(destination), "fixture-first-key");
+      assert.equal(read.mock.callCount(), 1);
+      assert.equal(directoryMode.mock.callCount(), 1);
+      assert.equal(fileMode.mock.callCount(), 1);
+    }
 
     store.setStoredKey(destination, meta, "fixture-next-key");
     assert.equal(store.getRevision(), 2);
@@ -228,6 +288,8 @@ test("redacts raw and encoded secrets, authorization headers, API-key headers, a
     'Headers {"Authorization":"Bearer test-auth","x-api-key":"test-other"}',
     "aUtHoRiZaTiOn: Basic fake-basic",
     "x-goog-api-key: fake-gemini",
+    "Ocp-Apim-Subscription-KEY: fake-azure-header",
+    '{"ocp-apim-subscription-key":"fake-azure-json","operation":"translate"}',
     "https://example.test/?key=fake-query&x=1",
     "Authorization\" : \"test-auth2\"",
   ].join("\n");
@@ -236,6 +298,8 @@ test("redacts raw and encoded secrets, authorization headers, API-key headers, a
     assert.ok(!result.includes(secret), `unredacted test secret: ${secret}`);
   }
   assert.ok(result.includes("[REDACTED]"));
+  assert.ok(!result.includes("fake-azure-header") && !result.includes("fake-azure-json"));
+  assert.ok(result.includes('"ocp-apim-subscription-key":"[REDACTED]","operation":"translate"'));
 });
 
 const identity: CacheIdentity = {
@@ -258,6 +322,7 @@ test("cache identity trims source and includes all output-affecting inputs", () 
   assert.notEqual(key, makeCacheKey({ ...identity, baseUrl: "https://example.test/V1" }));
   for (const providerIdentity of [
     { ...identity, provider: "google-free" as const },
+    { ...identity, provider: "azure-translator" as const },
     { ...identity, model: "tencent/Hunyuan-MT-7B" },
   ]) {
     assert.equal(makeCacheKey(providerIdentity), makeCacheKey({ ...providerIdentity, contextHint: "Ignored context" }));

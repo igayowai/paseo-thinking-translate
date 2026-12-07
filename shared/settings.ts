@@ -28,6 +28,7 @@ export const TARGET_LANGUAGE_NAMES: Readonly<Record<TargetLanguage, { native: st
 
 export const PROVIDER_KINDS = [
   "openai-compatible",
+  "azure-translator",
   "anthropic",
   "gemini",
   "google-free",
@@ -62,6 +63,10 @@ export interface ProviderPreset {
   readonly requiresApiKey: boolean;
 }
 
+const AZURE_BASE_URL = "https://api.cognitive.microsofttranslator.com";
+const AZURE_DEFAULT_REGION = "global";
+const AZURE_KEY_ENV_VAR = "AZURE_TRANSLATOR_KEY";
+
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   {
     id: "openai",
@@ -70,6 +75,15 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-4.1-mini",
     apiKeyEnvVar: "OPENAI_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "azure",
+    label: "Azure Translator (Free 2M)",
+    provider: "azure-translator",
+    baseUrl: AZURE_BASE_URL,
+    model: AZURE_DEFAULT_REGION,
+    apiKeyEnvVar: AZURE_KEY_ENV_VAR,
     requiresApiKey: true,
   },
   {
@@ -143,11 +157,12 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
  */
 export function canonicalCredentialDestination(provider: ProviderKind, baseUrl: string): string | null {
   if (provider === "google-free") return "google-free:https://translate.googleapis.com";
+  if (provider === "azure-translator") {
+    const endpoint = resolveAzureTranslatorEndpoint(baseUrl);
+    return endpoint ? "azure-translator:" + endpoint.url.origin + endpoint.credentialPath : null;
+  }
   const url = parseEndpointUrl(baseUrl);
   if (!url) return null;
-  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return null;
-  url.search = "";
-  url.hash = "";
   let pathname = url.pathname.replace(/\/+$/, "");
   if (provider === "openai-compatible") pathname = pathname.replace(/\/chat\/completions$/i, "");
   if (provider === "anthropic") pathname = pathname.replace(/\/v1(?:\/messages)?$/i, "");
@@ -183,6 +198,8 @@ export function isEnvVarApprovedForDestination(input: {
 
 export function defaultBaseUrlForProvider(provider: ProviderKind): string {
   switch (provider) {
+    case "azure-translator":
+      return AZURE_BASE_URL;
     case "openai-compatible":
       return "https://api.openai.com/v1";
     case "anthropic":
@@ -196,6 +213,8 @@ export function defaultBaseUrlForProvider(provider: ProviderKind): string {
 
 export function defaultModelForProvider(provider: ProviderKind): string {
   switch (provider) {
+    case "azure-translator":
+      return AZURE_DEFAULT_REGION;
     case "openai-compatible":
       return "gpt-4.1-mini";
     case "anthropic":
@@ -223,7 +242,26 @@ export function isValidEndpointUrl(url: string): boolean {
 
 export function isLocalEndpointUrl(url: string): boolean {
   const endpoint = parseEndpointUrl(url);
-  return endpoint !== null && ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname.toLowerCase());
+  return endpoint !== null && isLoopbackHost(endpoint);
+}
+
+function isLoopbackHost(url: URL): boolean {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase());
+}
+
+export function resolveAzureTranslatorEndpoint(baseUrl: string): { url: URL; credentialPath: string } | null {
+  const url = parseEndpointUrl(baseUrl);
+  if (!url || (url.protocol !== "https:" && !isLoopbackHost(url))) return null;
+  const path = url.pathname.replace(/\/+$/, "").replace(/\/translate$/i, "").replace(/\/+$/, "");
+  const resourceHost = url.hostname.endsWith(".cognitiveservices.azure.com");
+  const hasVersionPath = /\/translator\/text\/v3\.0(?:\/|$)/i;
+  const versionPath = "/translator/text/v3.0";
+  const unversionedPath = path.replace(/\/translator\/text\/v3\.0$/i, "");
+  const credentialPath = resourceHost && !hasVersionPath.test(unversionedPath) ? unversionedPath : path;
+  const servicePath = resourceHost && !hasVersionPath.test(credentialPath) ? credentialPath + versionPath : credentialPath;
+  url.pathname = servicePath + "/translate";
+  url.hash = "";
+  return { url, credentialPath };
 }
 
 export function isHunyuanMtModel(model: string): boolean {
@@ -231,7 +269,7 @@ export function isHunyuanMtModel(model: string): boolean {
 }
 
 export function providerUsesContextHint(provider: ProviderKind, model: string): boolean {
-  return provider !== "google-free" && !isHunyuanMtModel(model);
+  return provider !== "google-free" && provider !== "azure-translator" && !isHunyuanMtModel(model);
 }
 
 export function normalizeCacheBaseUrl(baseUrl: string): string {
